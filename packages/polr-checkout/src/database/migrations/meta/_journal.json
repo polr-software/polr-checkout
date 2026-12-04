@@ -15,6 +15,20 @@
       "when": 1780759118713,
       "tag": "0001_add_refunds",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1796243056590,
+      "tag": "0002_add_payment_recovery",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1796332409681,
+      "tag": "0003_enforce_payment_invariants",
+      "breakpoints": true
     }
   ]
 }

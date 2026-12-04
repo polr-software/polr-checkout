@@ -1,145 +1,116 @@
-# polr-checkout
+# POLR Checkout
 
-One-shot payments kit for TypeScript apps. Modular providers, runs inside your
-app, uses your database. No subscriptions, no metering — just create an order,
-collect the money, react to the result.
+Accept one-time payments in your TypeScript app. POLR Checkout stores orders and refunds in your PostgreSQL database and verifies Przelewy24 webhooks.
+
+## Set up checkout
+
+Install `@polr-software/checkout`, `@polr-software/przelewy24` and your database driver. Use `@neondatabase/serverless` for Neon HTTP or `pg` for Node.js PostgreSQL.
+
+Before serving requests, run `migrateDatabase(databaseUrl)` from `@polr-software/checkout/migrations/node-postgres` in a Node.js admin script with `pg` installed. This applies to both database drivers. For an existing 0.0.7 database, follow the [upgrade steps](#upgrade-from-007).
+
+Configure the server-side checkout instance. `APP_URL` is your public app origin. Omit `mode` for live payments and set `posId` if it differs from `merchantId`.
 
 ```ts
-import { przelewy24 } from "@polr-software/przelewy24";
-import { createCheckout, zoneShipping } from "@polr-software/checkout";
+import { createCheckout } from "@polr-software/checkout";
 import { neonHttpDatabase } from "@polr-software/checkout/database/neon-http";
+import { przelewy24 } from "@polr-software/przelewy24";
 
 export const checkout = createCheckout({
   database: neonHttpDatabase(process.env.DATABASE_URL!),
   provider: przelewy24({
     merchantId: Number(process.env.PRZELEWY24_MERCHANT_ID!),
-    // posId defaults to merchantId; set only if your POS id differs.
     crcKey: process.env.PRZELEWY24_CRC_KEY!,
     apiKey: process.env.PRZELEWY24_API_KEY!,
-    // mode defaults to "live"; set "sandbox" for testing.
     mode: "sandbox",
   }),
-  // Public origin of your app. Lets polr build an absolute webhook (statusUrl)
-  // and resolve relative returnUrls — required by Przelewy24.
   appUrl: process.env.APP_URL!,
-  // Default return URL; supports the {ORDER_ID} placeholder. May be relative
-  // when appUrl is set. Override per order via createOrder({ returnUrl }).
-  returnUrl: "/checkout/success?token={ORDER_ID}",
+  returnUrl: "/checkout/success?orderId={ORDER_ID}",
   currency: "PLN",
-  shipping: zoneShipping({
-    zones: [
-      { id: 1, name: "Strefa 1", amount: 500, geometry: zone1 },
-      { id: 2, name: "Strefa 2", amount: 1000, geometry: zone2 },
-    ],
-    onOutOfZone: "reject",
-  }),
-  hooks: {
-    orderPaid: async ({ order }) => {
-      // notify your POS, send a receipt, fulfill the order
-    },
-  },
-  events: {
-    "order.paid": async ({ payload }) => {
-      // analytics / logging only
-    },
-  },
 });
 ```
 
-In a Next.js app:
+In Next.js, expose `POST /polr/webhook/przelewy24`. For other Fetch-compatible runtimes, pass requests on that route to `checkout.handler(request)`.
 
 ```ts
 // app/polr/[...path]/route.ts
 import { polrWebhookHandler } from "@polr-software/checkout/handlers/next";
 import { checkout } from "@/lib/checkout";
 
-export const { GET, POST } = polrWebhookHandler(checkout);
+export const { POST } = polrWebhookHandler(checkout);
 ```
 
-Use `polrHandler(checkout)` only when your app intentionally exposes the
-order/shipping HTTP API. For a typical server-side integration, expose only the
-webhook route and call `checkout.createOrder`, `checkout.syncOrder`, and other
-methods from your server code.
+## Create an order
 
-After the buyer returns from the hosted payment page, you can reconcile the
-local order with the payment provider:
+Authenticate your order endpoints and check ownership. Calculate prices and shipping on the server. Amounts use minor units, so `2499` means PLN 24.99. Store an idempotency key per purchase and reuse it across retries with the same inputs.
 
 ```ts
-const order = await checkout.syncOrder({
+const order = await checkout.createOrder({
+  idempotencyKey: basket.checkoutAttemptId,
+  description: "Book purchase",
+  items: [{ name: "Book", quantity: 1, unitAmount: 2499 }],
+  customer: { name: buyer.name, email: buyer.email },
+});
+if (order.paymentUrl) return Response.redirect(order.paymentUrl, 303);
+```
+
+If a pending order has no payment URL, reconcile it using `checkout.syncOrder({ id })`. You can also sync on the buyer’s return. The return URL alone does not confirm payment. `cancelOrder` records a local cancellation. A verified late payment can still move the order to `paid`, so check `cancelledAt` before fulfillment.
+
+## Refund a payment
+
+Use `amount: "remaining"` for the full remaining balance or pass an amount in minor units for a partial refund. Reuse the refund key only for retries of the same refund. Only one locally requested refund per order can be pending at a time.
+
+```ts
+const { refundId, status } = await checkout.refundOrder({
   id: orderId,
-  closeIfUnpaid: true,
+  idempotencyKey: returnId,
+  amount: "remaining",
 });
 ```
 
-`syncOrder` is intentionally separate from `getOrder`, because it can update the
-local order. For Przelewy24 this matters because `urlStatus` notifications are
-sent only for correct payments. A failed or abandoned transaction may never hit
-your webhook, so the provider adapter checks `transaction/by/sessionId`.
+Refunds settle asynchronously. Only a confirmed refund increases `refundedAmount`. Use `checkout.syncRefund({ id: orderId, refundId })` to check a pending refund when the webhook is delayed. A lookup error leaves the refund pending until confirmation.
 
-## Refunds
+Temporary P24 Sandbox note. If refund lookup returns HTTP 401, wait for the signed webhook and keep the original refund request.
 
-Refund a paid order in full or in part. Each refund is stored as its own row
-(`polr_refund`), so one order can have several partial refunds.
+## Handle retries and fulfillment
 
-```ts
-// Full refund of the remaining balance:
-const { refundId, status } = await checkout.refundOrder({ id: orderId });
+Use `hooks.orderPaid` for fulfillment and `hooks.orderRefunded` for full returns. A hook can run again after an error or crash. Deduplicate fulfillment by order ID and full returns by refund ID. Use `events` for best-effort analytics or logging.
 
-// Partial refund (minor units), with a reason shown on the transfer:
-await checkout.refundOrder({
-  id: orderId,
-  amount: 500,
-  reason: "Out of stock: 1 item",
-});
-```
+After an interrupted submission, reconcile the original order or refund by ID. If the previous sender has terminated and the provider confirms it never accepted the request, retry through the sync method with the exact `confirmedUnsentAttempt`. An accepted payment with a lost redirect URL can still settle. A second payable session can charge the buyer twice.
 
-Refunds are asynchronous. `refundOrder` returns `status: "pending"` once the
-provider accepts the request — the money has not moved yet. The final state
-arrives as a provider notification on the same webhook route, which polr verifies
-and applies:
+## Upgrade from 0.0.7
 
-- the refund row becomes `completed` or `rejected`
-- on `completed`, the order's `refundedAmount` grows and its status moves to
-  `partially_refunded`, then `refunded` once the full amount is returned
+Pause old writers, back up the database and rehearse the upgrade on a copy. Run `getUpgradeIssues(pool)` from `@polr-software/checkout/migrations/node-postgres` before applying `migrateDatabase(pool)`. The migrator repeats the check and stops if issues remain.
 
-React to refunds with events (analytics/logging) or the blocking `orderRefunded`
-hook (fired only on a full refund):
+- Reconcile legacy refund results and totals against provider records. Preserve each request ID and move any reviewed `provider_data.error` to `legacyError`. Include completed refunds in the order total. Leave unconfirmed outcomes pending while you investigate.
+- Reconcile duplicate transaction IDs and orphan records against the provider. For a failed order with placeholder transaction ID `"0"`, check the original session before clearing the placeholder.
+- Check outstanding historical payment events against your fulfillment records. Perform any missing action idempotently and mark the specific event processed after confirming the result.
+- After migrating, bind each historical webhook alias to its original P24 environment, merchant and POS. Keep the old alias for delayed notifications. Fresh databases bind on first use.
+
+Using the verified options for each historical alias, record the account binding before resuming writes.
 
 ```ts
-createCheckout({
-  // ...
-  hooks: {
-    orderRefunded: async ({ order, refund }) => {
-      // restock, issue a credit note
-    },
-  },
-  events: {
-    "refund.completed": async ({ payload }) => {
-      // payload.order, payload.refund
-    },
-  },
-});
+const config = przelewy24(verifiedMerchantOptions);
+await pool.query("insert into polr_provider_account (provider_id, account_id) values ($1, $2)", [
+  config.id,
+  config.createAdapter().accountId,
+]);
 ```
 
-If the async notification never arrives, reconcile a pending refund with the
-provider, and list an order's refunds:
+Verify balances and bindings before enabling 0.1.0 writers. Replace the old public order routes with authenticated endpoints. Add idempotency keys to creates and refunds, supply a refund amount and handle a nullable payment URL. Drop `closeIfUnpaid` and paginate with `before: { createdAt, id }`. Handle errors via `PolrError.code` and `PolrError.statusCode`. Import database types from `@polr-software/checkout/database` and shipping helpers from `@polr-software/checkout/shipping`.
 
-```ts
-const refund = await checkout.syncRefund({ id: orderId, refundId });
-const { refunds } = await checkout.listRefunds({ orderId });
+## Develop locally
+
+Use the Bun version in `package.json`. Run `bun install --frozen-lockfile`, `bun run typecheck`, `bun run test:unit` and `bun run build`.
+
+Run the integration suite against disposable local databases. The suite supplies its own P24 HTTP fixture.
+
+```sh
+docker compose -f compose.test.yml up -d --wait
+bun run test:integration
+docker compose -f compose.test.yml down
 ```
 
-For Przelewy24, the refund API must be enabled on your merchant account (contact
-your account manager). Refunds are paid from your Przelewy24 balance, so a refund
-can be rejected for insufficient funds.
-
-Status: alpha. Currently supports Przelewy24 only — including full and partial
-refunds. Additional providers land in a later iteration.
-
-## Packages
-
-- `@polr-software/checkout` — framework core
-- `@polr-software/przelewy24` — Przelewy24 provider adapter
+[Przelewy24 REST API documentation](https://developers.przelewy24.pl/)
 
 ## License
 

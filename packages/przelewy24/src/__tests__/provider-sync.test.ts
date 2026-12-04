@@ -5,8 +5,6 @@ import { createPrzelewy24Provider } from "../przelewy24-provider";
 
 function createProviderWithResponse(response: unknown) {
   const client: Przelewy24Client = {
-    apiUrl: "https://sandbox.przelewy24.pl/api/v1",
-    authHeader: () => "Basic test",
     fetch: vi.fn().mockResolvedValue(response),
     trnRequestUrl: (token) => `https://sandbox.przelewy24.pl/trnRequest/${token}`,
   };
@@ -54,16 +52,12 @@ describe("Przelewy24 syncTransaction", () => {
     expect(result).toEqual({
       amount: 1000,
       currency: "PLN",
-      providerData: {
-        lastStatusCheck: createTransaction(2).data,
-        providerMethodId: 25,
-      },
       providerTransactionId: "987",
       status: "paid",
     });
   });
 
-  it("keeps advance payments pending", async () => {
+  it("verifies advance payments", async () => {
     const { provider } = createProviderWithResponse(createTransaction(1));
 
     await expect(
@@ -72,10 +66,10 @@ describe("Przelewy24 syncTransaction", () => {
         currency: "PLN",
         orderId: "order_1",
       }),
-    ).resolves.toMatchObject({ status: "pending" });
+    ).resolves.toMatchObject({ status: "requires_verification" });
   });
 
-  it("keeps no-payment status pending unless closeIfUnpaid is set", async () => {
+  it("keeps no-payment status pending", async () => {
     const { provider } = createProviderWithResponse(createTransaction(0));
 
     await expect(
@@ -87,24 +81,7 @@ describe("Przelewy24 syncTransaction", () => {
     ).resolves.toMatchObject({ status: "pending" });
   });
 
-  it("maps no-payment status to failed when closeIfUnpaid is set", async () => {
-    const { provider } = createProviderWithResponse(createTransaction(0));
-
-    await expect(
-      provider.syncTransaction?.({
-        amount: 1000,
-        closeIfUnpaid: true,
-        currency: "PLN",
-        orderId: "order_1",
-      }),
-    ).resolves.toMatchObject({
-      error: "Przelewy24 reported no payment",
-      providerTransactionId: "987",
-      status: "failed",
-    });
-  });
-
-  it("maps returned payment status to failed", async () => {
+  it("maps returned payment status to returned", async () => {
     const { provider } = createProviderWithResponse(createTransaction(3));
 
     await expect(
@@ -114,13 +91,13 @@ describe("Przelewy24 syncTransaction", () => {
         orderId: "order_1",
       }),
     ).resolves.toMatchObject({
-      error: "Przelewy24 reported returned payment",
+      error: "Przelewy24 returned payment",
       providerTransactionId: "987",
-      status: "failed",
+      status: "returned",
     });
   });
 
-  it("keeps missing remote transactions pending", async () => {
+  it("distinguishes a missing remote transaction", async () => {
     const { provider } = createProviderWithResponse(null);
 
     await expect(
@@ -129,6 +106,6 @@ describe("Przelewy24 syncTransaction", () => {
         currency: "PLN",
         orderId: "order_1",
       }),
-    ).resolves.toEqual({ status: "pending" });
+    ).resolves.toEqual({ status: "missing" });
   });
 });

@@ -1,9 +1,23 @@
-import { APIError } from "better-call/error";
+type RawError<K extends string = string> = {
+  readonly code: K;
+  message: string;
+};
 
-import { defineErrorCodes, type RawError } from "./error-codes";
+function defineErrorCodes<const T extends Record<string, string>>(codes: T) {
+  return Object.fromEntries(
+    Object.entries(codes).map(([code, message]) => [code, { code, message }]),
+  ) as {
+    [K in keyof T & string]: RawError<K>;
+  };
+}
 
 export const POLR_ERROR_CODES = defineErrorCodes({
+  IDEMPOTENCY_CONFLICT: "This operation key belongs to a different request",
+  OPERATION_BUSY: "Operation in progress or awaiting reconciliation",
+  INVALID_INPUT: "Invalid checkout input",
   DATABASE_REQUIRED: "A database adapter is required",
+  PROVIDER_REQUEST_REJECTED: "The provider definitively rejected this request",
+  PROVIDER_ACCOUNT_MISMATCH: "Provider alias is unbound or belongs to a different account",
   PROVIDER_REQUIRED: "A provider is required",
   PROVIDER_INVALID_CONFIG: "Provider config is invalid",
   PROVIDER_ID_MISMATCH: "Provider webhook route does not match the configured provider",
@@ -43,21 +57,27 @@ export const POLR_ERROR_CODES = defineErrorCodes({
 
 export type PolrErrorCode = keyof typeof POLR_ERROR_CODES;
 
-type APIErrorStatus = ConstructorParameters<typeof APIError>[0];
+const httpStatus = {
+  BAD_REQUEST: 400,
+  UNAUTHORIZED: 401,
+  NOT_FOUND: 404,
+  CONFLICT: 409,
+  BAD_GATEWAY: 502,
+  SERVICE_UNAVAILABLE: 503,
+} as const;
 
-export class PolrError extends APIError {
-  code: string;
+export class PolrError extends Error {
+  readonly statusCode: number;
+  readonly code: string;
 
-  constructor(status: APIErrorStatus, error: RawError, message?: string) {
-    super(status, {
-      message: message ?? error.message,
-      code: error.code,
-    });
-    this.code = error.code;
+  constructor(status: keyof typeof httpStatus, error: RawError, message?: string) {
+    super(message ?? error.message);
     this.name = "PolrError";
+    this.statusCode = httpStatus[status];
+    this.code = error.code;
   }
 
-  static from(status: APIErrorStatus, error: RawError, message?: string) {
+  static from(status: keyof typeof httpStatus, error: RawError, message?: string) {
     return new PolrError(status, error, message);
   }
 }

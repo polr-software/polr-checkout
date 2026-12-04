@@ -5,8 +5,6 @@ import { createPrzelewy24Provider } from "../przelewy24-provider";
 
 function createProvider(fetchImpl: Przelewy24Client["fetch"]) {
   const client: Przelewy24Client = {
-    apiUrl: "https://sandbox.przelewy24.pl/api/v1",
-    authHeader: () => "Basic test",
     fetch: fetchImpl,
     trnRequestUrl: (token) => `https://sandbox.przelewy24.pl/trnRequest/${token}`,
   };
@@ -74,7 +72,23 @@ describe("Przelewy24 refund", () => {
         providerTransactionId: "987",
         refundId: "rfn_1",
       }),
-    ).rejects.toThrow("exceeds available");
+    ).resolves.toMatchObject({ status: "rejected" });
+  });
+
+  it("rejects a relative refund callback before sending the request", async () => {
+    const fetchImpl = vi.fn();
+    const { provider } = createProvider(fetchImpl);
+    await expect(
+      provider.refund!({
+        amount: 100,
+        currency: "PLN",
+        orderId: "order",
+        providerTransactionId: "987",
+        refundId: "refund",
+        statusUrl: "/polr/webhook/przelewy24",
+      }),
+    ).rejects.toMatchObject({ code: "PROVIDER_REQUEST_REJECTED" });
+    expect(fetchImpl).not.toHaveBeenCalled();
   });
 
   it("rejects a non-numeric provider transaction id", async () => {

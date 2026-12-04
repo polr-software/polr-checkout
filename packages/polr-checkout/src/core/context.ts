@@ -1,34 +1,51 @@
-import { createDatabase, type PolrStore } from "../database/index";
+import { PolrError, POLR_ERROR_CODES } from "./errors";
+import type { PolrStore } from "../database/store";
 import type { PaymentProvider } from "../providers/provider";
-import type { PolrOptions } from "../types/options";
-import { createPolrLogger, type PolrInternalLogger } from "./logger";
-import { assertValidPolrOptions } from "./validate-options";
+import type { PolrLogger, PolrOptions } from "../types/options";
+import { createPolrLogger } from "./logger";
+import { assertValidPolrOptions } from "./validation";
 
 export interface PolrContext {
   options: PolrOptions;
-  basePath: string;
+  webhookPath: string;
+  statusUrl: string;
   appUrl?: string;
+  ensureAccount(): Promise<void>;
   store: PolrStore;
   provider: PaymentProvider;
   defaultCurrency: string;
   minOrderAmount: number;
-  logger: PolrInternalLogger;
+  logger: Required<PolrLogger>;
 }
 
-export async function createContext(options: PolrOptions): Promise<PolrContext> {
+export function createContext(options: PolrOptions): PolrContext {
   assertValidPolrOptions(options);
 
-  const store = createDatabase(options.database);
+  const store = options.database.store;
   const provider = options.provider.createAdapter();
-  const basePath = options.basePath ?? "/polr";
+  if (provider.id !== options.provider.id)
+    throw PolrError.from("BAD_REQUEST", POLR_ERROR_CODES.PROVIDER_ID_MISMATCH);
+  const basePath = (options.basePath ?? "/polr").replace(/\/+$/, "");
   const appUrl = options.appUrl ? options.appUrl.replace(/\/+$/, "") : undefined;
   const defaultCurrency = options.currency ?? "PLN";
   const minOrderAmount = options.minOrderAmount ?? 0;
 
+  let binding: Promise<void> | undefined;
+  const webhookPath = basePath + "/webhook/" + provider.id;
   return {
     options,
-    basePath,
+    webhookPath,
+    statusUrl: appUrl ? new URL(webhookPath, appUrl).href : webhookPath,
     appUrl,
+    ensureAccount() {
+      if (!provider.accountId) return Promise.resolve();
+      return (binding ??= store
+        .bindProviderAccount(provider.id, provider.accountId)
+        .catch((error: unknown) => {
+          binding = undefined;
+          throw error;
+        }));
+    },
     store,
     provider,
     defaultCurrency,

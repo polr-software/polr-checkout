@@ -1,0 +1,11 @@
+{
+  "ignorePatterns": [
+    "AGENTS.md",
+    ".turbo/**",
+    "**/database/migrations/**",
+    "**/dist/**",
+    "bun.lock",
+    ".claude/**"
+  ],
+  "sortPackageJson": false
+}

@@ -9,4 +9,10 @@ export type {
   PolrDatabaseAdapter,
   PolrStore,
 } from "./store";
-export { createDatabase } from "./store";
+export type {
+  NewStoredOrder,
+  NewStoredRefund,
+  StoredOrder,
+  StoredRefund,
+  StoredWebhookEvent,
+} from "../types/models";

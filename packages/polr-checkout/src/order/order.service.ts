@@ -1,26 +1,20 @@
+import { deliverHooks, emitEvent, toEventPayload } from "../core/events";
 import type { PolrContext } from "../core/context";
 import { PolrError, POLR_ERROR_CODES } from "../core/errors";
-import { generateId, generateOrderId } from "../core/utils";
-import type { NormalizedAddress, ProviderTransactionItem } from "../providers/provider";
+import { validateKey } from "../core/validation";
+import type { NormalizedAddress } from "../providers/provider";
 import type { ShippingResult } from "../shipping/shipping";
-import type {
-  PolrEventName,
-  PolrEventMap,
-  PolrOrderEventPayload,
-  PolrRefundEventPayload,
-} from "../types/events";
 import type {
   NewStoredOrder,
   OrderCustomer,
   OrderItem,
   OrderShippingSnapshot,
   OrderStatus,
-  RefundStatus,
   StoredOrder,
-  StoredRefund,
 } from "../types/models";
 
 export interface CreateOrderInput {
+  idempotencyKey: string;
   description: string;
   currency?: string;
   items: ReadonlyArray<{
@@ -53,23 +47,25 @@ export interface CreateOrderInput {
 
 export interface CreateOrderResult {
   id: string;
-  paymentUrl: string;
+  status: OrderStatus;
+  error: string | null;
+  paymentUrl: string | null;
   amount: number;
   subtotal: number;
   currency: string;
   shipping: OrderShippingSnapshot | null;
 }
 
-export type GetOrderResult = StoredOrder;
+export type GetOrderResult = ReturnType<typeof toOrderResult>;
 
 export interface ListOrdersInput {
   status?: OrderStatus;
   limit?: number;
-  before?: Date;
+  before?: { createdAt: Date; id: string };
 }
 
 export interface ListOrdersResult {
-  orders: StoredOrder[];
+  orders: GetOrderResult[];
   hasMore: boolean;
 }
 
@@ -83,46 +79,13 @@ export interface CancelOrderResult {
   status: OrderStatus;
 }
 
-export interface RefundOrderInput {
-  id: string;
-  /** Minor units. Defaults to the full remaining refundable amount. */
-  amount?: number;
-  reason?: string;
-}
-
-export interface RefundOrderResult {
-  refundId: string;
-  status: RefundStatus;
-  amount: number;
-}
-
-export interface SyncRefundInput {
-  id: string;
-  refundId: string;
-}
-
-export interface ListRefundsInput {
-  orderId?: string;
-  status?: RefundStatus;
-  limit?: number;
-  before?: Date;
-}
-
-export interface ListRefundsResult {
-  refunds: StoredRefund[];
-  hasMore: boolean;
-}
-
 export interface SyncOrderInput {
+  /** Retry only after confirming the old sender stopped and P24 did not accept its request. */
+  confirmedUnsentAttempt?: string;
   id: string;
-  /**
-   * Allows provider-specific "no payment" states to close the order as failed.
-   * Useful after the buyer returns from a hosted payment page or after a local timeout.
-   */
-  closeIfUnpaid?: boolean;
 }
 
-export type SyncOrderResult = StoredOrder;
+export type SyncOrderResult = GetOrderResult;
 
 export interface ResolveShippingInput {
   address?: NormalizedAddress | null;
@@ -136,13 +99,17 @@ export async function createOrder(
   ctx: PolrContext,
   input: CreateOrderInput,
 ): Promise<CreateOrderResult> {
-  return ctx.logger.trace.run("ord", async () => {
+  validateKey(input.idempotencyKey);
+  await ctx.ensureAccount();
+  const requestHash = await hashRequest(input);
+  let stored = await ctx.store.getOrderByKey(ctx.provider.id, input.idempotencyKey);
+  if (!stored) {
     if (!input.items || input.items.length === 0) {
       throw PolrError.from("BAD_REQUEST", POLR_ERROR_CODES.ITEMS_REQUIRED);
     }
     const items = input.items.map(normalizeItem);
     const subtotal = items.reduce((sum, item) => sum + item.unitAmount * item.quantity, 0);
-    if (subtotal <= 0) {
+    if (!Number.isSafeInteger(subtotal) || subtotal <= 0 || subtotal > 2147483647) {
       throw PolrError.from("BAD_REQUEST", POLR_ERROR_CODES.AMOUNT_INVALID);
     }
 
@@ -151,6 +118,14 @@ export async function createOrder(
     const shipping = await resolveShippingForOrder(ctx, input);
     const amount = subtotal + (shipping?.amount ?? 0);
 
+    if (
+      !Number.isInteger(amount) ||
+      amount < subtotal ||
+      amount > 2147483647 ||
+      !/^[A-Z]{3}$/.test(currency)
+    ) {
+      throw PolrError.from("BAD_REQUEST", POLR_ERROR_CODES.AMOUNT_INVALID);
+    }
     if (amount < ctx.minOrderAmount) {
       throw PolrError.from(
         "BAD_REQUEST",
@@ -159,28 +134,14 @@ export async function createOrder(
       );
     }
 
-    const id = generateOrderId();
+    const id = crypto.randomUUID();
     const rawReturnUrl = input.returnUrl ?? ctx.options.returnUrl;
     if (!rawReturnUrl) {
       throw PolrError.from("BAD_REQUEST", POLR_ERROR_CODES.RETURN_URL_REQUIRED);
     }
-    const returnUrl = resolvePublicUrl(ctx, applyOrderIdPlaceholder(rawReturnUrl, id));
-    const statusUrl = buildStatusUrl(ctx);
+    const returnUrl = resolvePublicUrl(ctx, rawReturnUrl.replaceAll("{ORDER_ID}", id));
+    const statusUrl = ctx.statusUrl;
     const metadata = input.metadata ?? {};
-
-    const transaction = await ctx.provider.createTransaction({
-      orderId: id,
-      amount,
-      currency,
-      description: input.description,
-      customer,
-      items: items as ProviderTransactionItem[],
-      shipping: shipping ? { amount: shipping.amount, label: shipping.label } : null,
-      returnUrl,
-      statusUrl,
-      metadata,
-      providerOptions: input.providerOptions,
-    });
 
     const orderRow: NewStoredOrder = {
       id,
@@ -200,74 +161,161 @@ export async function createOrder(
         : null,
       customer,
       providerId: ctx.provider.id,
-      providerTransactionId: transaction.providerTransactionId ?? null,
-      providerData: {
-        ...transaction.providerData,
-        paymentUrl: transaction.paymentUrl,
-      },
+      idempotencyKey: input.idempotencyKey,
+      requestHash,
+      dispatch: "ready",
+      statusUrl,
+      providerOptions: input.providerOptions,
       metadata,
       returnUrl,
     };
 
-    const stored = await ctx.store.createOrder(orderRow);
+    stored = await ctx.store.createOrder(orderRow);
+    if (stored.id === id) await emitEvent(ctx, "order.created", { order: toEventPayload(stored) });
+  }
+  if (stored.requestHash !== requestHash)
+    throw PolrError.from("CONFLICT", POLR_ERROR_CODES.IDEMPOTENCY_CONFLICT);
+  if (stored.dispatch === "ready") stored = await registerOrder(ctx, stored, "ready");
+  return {
+    id: stored.id,
+    status: stored.status,
+    error: stored.error,
+    paymentUrl:
+      stored.status === "pending" && typeof stored.providerData.paymentUrl === "string"
+        ? stored.providerData.paymentUrl
+        : null,
+    amount: stored.amount,
+    subtotal: stored.subtotal,
+    currency: stored.currency,
+    shipping: stored.shipping,
+  };
+}
 
-    await emitEvent(ctx, "order.created", { order: toEventPayload(stored) });
+async function hashRequest(input: CreateOrderInput) {
+  const json = JSON.stringify(input, (_key, value: unknown) =>
+    value && typeof value === "object" && !Array.isArray(value)
+      ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
+      : value,
+  );
+  const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(json));
+  return Array.from(new Uint8Array(bytes), (b) => b.toString(16).padStart(2, "0")).join("");
+}
 
-    return {
-      id: stored.id,
-      paymentUrl: transaction.paymentUrl,
-      amount: stored.amount,
-      subtotal: stored.subtotal,
-      currency: stored.currency,
-      shipping: stored.shipping,
-    };
-  });
+async function registerOrder(ctx: PolrContext, order: StoredOrder, expected: string) {
+  const attempt = await ctx.store.claimDispatch("order", order.id, expected);
+  if (attempt) {
+    let result;
+    try {
+      result = await ctx.provider.createTransaction({
+        orderId: order.id,
+        amount: order.amount,
+        currency: order.currency,
+        description: order.description,
+        customer: order.customer,
+        items: order.items,
+        shipping: order.shipping,
+        returnUrl: order.returnUrl!,
+        statusUrl: order.statusUrl!,
+        metadata: order.metadata,
+        providerOptions: order.providerOptions ?? undefined,
+      });
+    } catch (error) {
+      if (
+        error instanceof PolrError &&
+        error.code === POLR_ERROR_CODES.PROVIDER_REQUEST_REJECTED.code
+      ) {
+        const failed = await ctx.store.setOrderFailed({ id: order.id, attempt, error: error.code });
+        if (failed)
+          await emitEvent(ctx, "order.failed", {
+            order: toEventPayload(failed),
+            error: failed.error,
+          });
+      } else {
+        ctx.logger.warn({ orderId: order.id, attempt }, "Registration needs reconciliation");
+        return { ...order, dispatch: attempt };
+      }
+    }
+    if (result) {
+      try {
+        await ctx.store.finishRegistration(
+          order.id,
+          attempt,
+          { ...result.providerData, paymentUrl: result.paymentUrl },
+          result.providerTransactionId,
+        );
+        return (await ctx.store.getOrder(order.id))!;
+      } catch {
+        ctx.logger.warn(
+          { orderId: order.id, attempt },
+          "Registration acknowledgment needs reconciliation",
+        );
+        return { ...order, dispatch: attempt };
+      }
+    }
+  }
+  return (await ctx.store.getOrder(order.id))!;
 }
 
 export async function getOrder(ctx: PolrContext, id: string): Promise<StoredOrder | null> {
-  return ctx.store.getOrder(id);
+  await ctx.ensureAccount();
+  const order = await ctx.store.getOrder(id);
+  return order?.providerId === ctx.provider.id ? order : null;
 }
 
 export async function syncOrder(
   ctx: PolrContext,
   input: SyncOrderInput,
-): Promise<SyncOrderResult | null> {
+): Promise<StoredOrder | null> {
   const existing = await getOrder(ctx, input.id);
-  if (!existing || existing.status !== "pending" || !ctx.provider.syncTransaction) {
-    return existing;
-  }
+  if (!existing) return null;
+  await deliverHooks(ctx, existing);
+  if (existing.status === "pending" && existing.dispatch === "ready")
+    return registerOrder(ctx, existing, "ready");
+  if (existing.status === "returned" || !ctx.provider.syncTransaction)
+    return getOrder(ctx, input.id);
 
   const synced = await ctx.provider.syncTransaction({
     amount: existing.amount,
-    closeIfUnpaid: input.closeIfUnpaid,
     currency: existing.currency,
     orderId: existing.id,
     providerData: existing.providerData,
     providerTransactionId: existing.providerTransactionId,
   });
 
-  if (synced.status === "pending") {
-    return existing;
+  if (
+    existing.status === "pending" &&
+    synced.status === "missing" &&
+    existing.dispatch &&
+    existing.dispatch === input.confirmedUnsentAttempt
+  ) {
+    return registerOrder(ctx, existing, existing.dispatch);
   }
-
-  if (synced.status === "paid") {
+  if (existing.paidAt && synced.status !== "returned") return getOrder(ctx, input.id);
+  if (synced.status === "pending" || synced.status === "missing") return getOrder(ctx, input.id);
+  if (synced.status === "paid" || synced.status === "requires_verification") {
+    if (synced.status === "requires_verification" && !ctx.provider.verifyTransaction)
+      throw PolrError.from("BAD_GATEWAY", POLR_ERROR_CODES.PROVIDER_VERIFY_FAILED);
     return processProviderPaidOrder(ctx, {
-      amount: synced.amount ?? existing.amount,
-      currency: synced.currency ?? existing.currency,
+      amount: synced.amount,
+      currency: synced.currency,
       id: existing.id,
       providerData: synced.providerData,
-      providerTransactionId: synced.providerTransactionId ?? existing.providerTransactionId,
+      providerTransactionId: synced.providerTransactionId,
+      verified: synced.status === "paid",
     });
   }
 
-  const failed = await markOrderFailed(ctx, {
+  if (synced.status !== "failed" && synced.status !== "returned")
+    throw PolrError.from("BAD_GATEWAY", POLR_ERROR_CODES.PROVIDER_VERIFY_FAILED);
+  const failed = await ctx.store.setOrderFailed({
+    returned: synced.status === "returned",
     error: synced.error ?? "Provider reported failed payment",
     id: existing.id,
     providerData: synced.providerData,
     providerTransactionId: synced.providerTransactionId ?? existing.providerTransactionId,
   });
 
-  if (failed) {
+  if (failed && !failed.paidAt) {
     await emitEvent(ctx, "order.failed", {
       error: failed.error,
       order: toEventPayload(failed),
@@ -281,7 +329,9 @@ export async function listOrders(
   ctx: PolrContext,
   input: ListOrdersInput = {},
 ): Promise<ListOrdersResult> {
-  return ctx.store.listOrders(input);
+  await ctx.ensureAccount();
+  const { orders, hasMore } = await ctx.store.listOrders({ ...input, providerId: ctx.provider.id });
+  return { orders: orders.map(toOrderResult), hasMore };
 }
 
 export async function cancelOrder(
@@ -292,179 +342,14 @@ export async function cancelOrder(
   if (!existing) {
     throw PolrError.from("NOT_FOUND", POLR_ERROR_CODES.ORDER_NOT_FOUND);
   }
-  if (existing.status === "paid" || existing.status === "refunded") {
+  if (existing.status === "cancelled") return { id: existing.id, status: existing.status };
+  if (existing.status !== "pending") {
     throw PolrError.from("CONFLICT", POLR_ERROR_CODES.ORDER_INVALID_STATE);
   }
-  const updated = await ctx.store.setOrderCancelled(input);
-  if (!updated) {
-    throw PolrError.from("NOT_FOUND", POLR_ERROR_CODES.ORDER_NOT_FOUND);
-  }
+  const updated = (await ctx.store.setOrderCancelled(input)) ?? (await getOrder(ctx, input.id));
+  if (updated?.status !== "cancelled")
+    throw PolrError.from("CONFLICT", POLR_ERROR_CODES.ORDER_INVALID_STATE);
   return { id: updated.id, status: updated.status };
-}
-
-export async function refundOrder(
-  ctx: PolrContext,
-  input: RefundOrderInput,
-): Promise<RefundOrderResult> {
-  return ctx.logger.trace.run("rfn", async () => {
-    const order = await getOrder(ctx, input.id);
-    if (!order) {
-      throw PolrError.from("NOT_FOUND", POLR_ERROR_CODES.ORDER_NOT_FOUND);
-    }
-    if (order.status !== "paid" && order.status !== "partially_refunded") {
-      throw PolrError.from(
-        "CONFLICT",
-        POLR_ERROR_CODES.ORDER_NOT_REFUNDABLE,
-        `Order ${order.id} is ${order.status}`,
-      );
-    }
-    if (!order.providerTransactionId) {
-      throw PolrError.from(
-        "CONFLICT",
-        POLR_ERROR_CODES.ORDER_NOT_REFUNDABLE,
-        `Order ${order.id} has no provider transaction id`,
-      );
-    }
-    if (!ctx.provider.refund) {
-      throw PolrError.from("BAD_REQUEST", POLR_ERROR_CODES.PROVIDER_REFUND_UNSUPPORTED);
-    }
-
-    const remaining = order.amount - order.refundedAmount;
-    const amount = input.amount ?? remaining;
-    if (!Number.isInteger(amount) || amount <= 0) {
-      throw PolrError.from("BAD_REQUEST", POLR_ERROR_CODES.AMOUNT_INVALID);
-    }
-    if (amount > remaining) {
-      throw PolrError.from(
-        "CONFLICT",
-        POLR_ERROR_CODES.REFUND_AMOUNT_EXCEEDS,
-        `Refund amount ${amount} exceeds remaining refundable ${remaining}`,
-      );
-    }
-
-    const refundId = generateId("rfn");
-    const stored = await ctx.store.createRefund({
-      id: refundId,
-      orderId: order.id,
-      providerId: ctx.provider.id,
-      amount,
-      currency: order.currency,
-      reason: input.reason ?? null,
-      status: "pending",
-    });
-    await emitEvent(ctx, "refund.created", {
-      order: toEventPayload(order),
-      refund: toRefundEventPayload(stored),
-    });
-
-    let result;
-    try {
-      result = await ctx.provider.refund({
-        orderId: order.id,
-        providerTransactionId: order.providerTransactionId,
-        refundId,
-        amount,
-        currency: order.currency,
-        reason: input.reason,
-        statusUrl: buildStatusUrl(ctx),
-      });
-    } catch (error) {
-      await applyRefundResolution(ctx, {
-        refundId,
-        status: "rejected",
-        providerData: { error: error instanceof Error ? error.message : String(error) },
-      });
-      if (error instanceof PolrError) throw error;
-      const message = error instanceof Error ? error.message : String(error);
-      throw PolrError.from("BAD_GATEWAY", POLR_ERROR_CODES.PROVIDER_REFUND_FAILED, message);
-    }
-
-    if (result.status === "completed" || result.status === "rejected") {
-      await applyRefundResolution(ctx, {
-        refundId,
-        status: result.status,
-        providerData: result.providerData,
-      });
-    }
-
-    return { refundId, status: result.status as RefundStatus, amount };
-  });
-}
-
-export async function syncRefund(
-  ctx: PolrContext,
-  input: SyncRefundInput,
-): Promise<StoredRefund | null> {
-  const refund = await ctx.store.getRefund(input.refundId);
-  if (!refund || refund.orderId !== input.id) {
-    throw PolrError.from("NOT_FOUND", POLR_ERROR_CODES.REFUND_NOT_FOUND);
-  }
-  if (refund.status !== "pending" || !ctx.provider.syncRefund) {
-    return refund;
-  }
-  const order = await getOrder(ctx, refund.orderId);
-  if (!order || !order.providerTransactionId) {
-    return refund;
-  }
-
-  const result = await ctx.provider.syncRefund({
-    orderId: order.id,
-    providerTransactionId: order.providerTransactionId,
-    refundId: refund.id,
-  });
-  if (result.status === "completed" || result.status === "rejected") {
-    await applyRefundResolution(ctx, {
-      refundId: refund.id,
-      status: result.status,
-      providerData: result.providerData,
-    });
-  }
-
-  return ctx.store.getRefund(refund.id);
-}
-
-export async function listRefunds(
-  ctx: PolrContext,
-  input: ListRefundsInput = {},
-): Promise<ListRefundsResult> {
-  return ctx.store.listRefunds(input);
-}
-
-export async function getRefund(ctx: PolrContext, id: string): Promise<StoredRefund | null> {
-  return ctx.store.getRefund(id);
-}
-
-/**
- * Resolves a pending refund to `completed`/`rejected`, updates the order and
- * emits the matching events. Shared by `refundOrder`, the refund webhook and
- * `syncRefund`. Idempotent: a no-op when the refund is no longer pending.
- */
-export async function applyRefundResolution(
-  ctx: PolrContext,
-  input: {
-    refundId: string;
-    status: "completed" | "rejected";
-    providerData?: Record<string, unknown>;
-  },
-): Promise<void> {
-  const result = await ctx.store.setRefundStatus({
-    id: input.refundId,
-    status: input.status,
-    providerData: input.providerData,
-  });
-  if (!result) return;
-
-  const orderPayload = toEventPayload(result.order);
-  const refundPayload = toRefundEventPayload(result.refund);
-
-  if (result.refund.status === "completed") {
-    await emitEvent(ctx, "refund.completed", { order: orderPayload, refund: refundPayload });
-    if (result.order.status === "refunded") {
-      await runOrderRefundedHook(ctx, { order: orderPayload, refund: refundPayload });
-    }
-  } else {
-    await emitEvent(ctx, "refund.rejected", { order: orderPayload, refund: refundPayload });
-  }
 }
 
 export async function resolveShipping(
@@ -474,26 +359,13 @@ export async function resolveShipping(
   if (!ctx.options.shipping) {
     throw PolrError.from("BAD_REQUEST", POLR_ERROR_CODES.SHIPPING_RESOLVER_MISSING);
   }
-  return ctx.options.shipping.resolve(input);
-}
-
-export async function markOrderPaid(
-  ctx: PolrContext,
-  input: { id: string; providerTransactionId: string; providerData?: Record<string, unknown> },
-): Promise<StoredOrder | null> {
-  return ctx.store.setOrderPaid(input);
-}
-
-export async function markOrderFailed(
-  ctx: PolrContext,
-  input: {
-    id: string;
-    error: string;
-    providerData?: Record<string, unknown>;
-    providerTransactionId?: string | null;
-  },
-): Promise<StoredOrder | null> {
-  return ctx.store.setOrderFailed(input);
+  const result = await ctx.options.shipping.resolve(input);
+  if (
+    result &&
+    (!Number.isSafeInteger(result.amount) || result.amount < 0 || result.amount > 2147483647)
+  )
+    throw PolrError.from("BAD_REQUEST", POLR_ERROR_CODES.AMOUNT_INVALID);
+  return result;
 }
 
 export async function processProviderPaidOrder(
@@ -502,6 +374,7 @@ export async function processProviderPaidOrder(
     id: string;
     amount: number;
     currency: string;
+    verified?: boolean;
     providerTransactionId?: string | null;
     providerData?: Record<string, unknown>;
   },
@@ -526,123 +399,78 @@ export async function processProviderPaidOrder(
       `Provider amount ${input.amount} does not match order amount ${existing.amount}`,
     );
   }
-  if (existing.currency.toUpperCase() !== input.currency.toUpperCase()) {
+  if (
+    typeof input.currency !== "string" ||
+    existing.currency.toUpperCase() !== input.currency.toUpperCase()
+  ) {
     throw PolrError.from(
       "CONFLICT",
       POLR_ERROR_CODES.ORDER_CURRENCY_MISMATCH,
       `Provider currency ${input.currency} does not match order currency ${existing.currency}`,
     );
   }
-  if (existing.status === "paid") {
-    await runOrderPaidHook(ctx, { order: toEventPayload(existing) });
+  if (existing.providerTransactionId && existing.providerTransactionId !== providerTransactionId)
+    throw PolrError.from("CONFLICT", POLR_ERROR_CODES.ORDER_INVALID_STATE);
+  if (existing.paidAt) {
+    await deliverHooks(ctx, existing);
     return existing;
   }
-  if (existing.status !== "pending") {
-    throw PolrError.from(
-      "CONFLICT",
-      POLR_ERROR_CODES.ORDER_INVALID_STATE,
-      `Order ${existing.id} is ${existing.status}`,
-    );
-  }
-
-  if (ctx.provider.verifyTransaction) {
-    await ctx.provider.verifyTransaction({
+  if (existing.status === "returned")
+    throw PolrError.from("CONFLICT", POLR_ERROR_CODES.ORDER_INVALID_STATE);
+  if (!input.verified && ctx.provider.verifyTransaction) {
+    const transaction = {
       amount: input.amount,
       currency: input.currency,
       orderId: input.id,
       providerTransactionId,
-    });
+    };
+    try {
+      await ctx.provider.verifyTransaction(transaction);
+    } catch (error) {
+      // A previous verify may have succeeded even though its response was lost.
+      const state = await ctx.provider.syncTransaction?.(transaction);
+      if (
+        state?.status !== "paid" ||
+        state.amount !== input.amount ||
+        state.currency !== input.currency ||
+        state.providerTransactionId !== providerTransactionId
+      )
+        throw error;
+    }
   }
 
-  const updated = await markOrderPaid(ctx, {
+  const updated = await ctx.store.setOrderPaid({
+    notify: !!ctx.options.hooks?.orderPaid,
     id: input.id,
     providerData: input.providerData,
     providerTransactionId,
   });
   const paidOrder = updated ?? (await ctx.store.getOrder(input.id));
-  if (!paidOrder || paidOrder.status !== "paid") {
+  if (!paidOrder?.paidAt || paidOrder.providerTransactionId !== providerTransactionId) {
     throw PolrError.from("CONFLICT", POLR_ERROR_CODES.ORDER_INVALID_STATE);
   }
   if (updated) {
     await emitEvent(ctx, "order.paid", { order: toEventPayload(updated) });
   }
-  await runOrderPaidHook(ctx, { order: toEventPayload(paidOrder) });
+  await deliverHooks(ctx, paidOrder);
 
   return paidOrder;
 }
 
-export function toEventPayload(row: StoredOrder): PolrOrderEventPayload {
+export function toOrderResult(row: StoredOrder) {
   return {
-    id: row.id,
-    status: row.status,
-    amount: row.amount,
-    subtotal: row.subtotal,
-    currency: row.currency,
-    description: row.description,
-    customer: row.customer,
-    items: row.items,
-    shipping: row.shipping,
-    metadata: row.metadata,
-    providerId: row.providerId,
-    providerTransactionId: row.providerTransactionId,
-    paidAt: row.paidAt,
-    createdAt: row.createdAt,
+    ...toEventPayload(row),
+    refundedAmount: row.refundedAmount,
+    providerReturnedAt: row.providerReturnedAt,
+    cancelReason: row.cancelReason,
+    error: row.error,
+    updatedAt: row.updatedAt,
+    dispatch: row.dispatch,
+    paymentUrl:
+      row.status === "pending" && typeof row.providerData.paymentUrl === "string"
+        ? row.providerData.paymentUrl
+        : null,
   };
-}
-
-export function toRefundEventPayload(row: StoredRefund): PolrRefundEventPayload {
-  return {
-    id: row.id,
-    orderId: row.orderId,
-    amount: row.amount,
-    currency: row.currency,
-    status: row.status,
-    reason: row.reason,
-    createdAt: row.createdAt,
-  };
-}
-
-export async function emitEvent<TName extends PolrEventName>(
-  ctx: PolrContext,
-  name: TName,
-  payload: PolrEventMap[TName],
-): Promise<void> {
-  const handlers = ctx.options.events;
-  if (!handlers) return;
-
-  const event = { name, payload } as { name: TName; payload: PolrEventMap[TName] };
-
-  try {
-    const direct = handlers[name];
-    if (direct) await direct(event as never);
-  } catch (error) {
-    ctx.logger.error({ err: error, event: name }, "event handler failed");
-  }
-
-  try {
-    const wildcard = handlers["*"];
-    if (wildcard) {
-      await wildcard({
-        event: event as { name: PolrEventName; payload: PolrEventMap[PolrEventName] },
-      });
-    }
-  } catch (error) {
-    ctx.logger.error({ err: error, event: name }, "wildcard event handler failed");
-  }
-}
-
-export async function runOrderPaidHook(
-  ctx: PolrContext,
-  payload: PolrEventMap["order.paid"],
-): Promise<void> {
-  await ctx.options.hooks?.orderPaid?.(payload);
-}
-
-export async function runOrderRefundedHook(
-  ctx: PolrContext,
-  payload: PolrEventMap["refund.completed"],
-): Promise<void> {
-  await ctx.options.hooks?.orderRefunded?.(payload);
 }
 
 async function resolveShippingForOrder(
@@ -657,7 +485,7 @@ async function resolveShippingForOrder(
     throw PolrError.from("BAD_REQUEST", POLR_ERROR_CODES.SHIPPING_ADDRESS_REQUIRED);
   }
 
-  const result = await ctx.options.shipping.resolve({
+  const result = await resolveShipping(ctx, {
     address: input.shipping.address ?? null,
     coordinates: input.shipping.coordinates ?? null,
     cart: input.items,
@@ -685,7 +513,7 @@ function normalizeItem(item: CreateOrderInput["items"][number]): OrderItem {
 }
 
 function normalizeCustomer(customer: CreateOrderInput["customer"]): OrderCustomer {
-  if (!customer || !customer.email || !customer.name) {
+  if (!customer?.email?.trim() || !customer.name?.trim()) {
     throw PolrError.from("BAD_REQUEST", POLR_ERROR_CODES.CUSTOMER_REQUIRED);
   }
   return {
@@ -696,25 +524,14 @@ function normalizeCustomer(customer: CreateOrderInput["customer"]): OrderCustome
   };
 }
 
-function buildStatusUrl(ctx: PolrContext): string {
-  const path = `${ctx.basePath}/webhook/${ctx.provider.id}`;
-  return ctx.appUrl ? new URL(path, ctx.appUrl).toString() : path;
-}
-
-function applyOrderIdPlaceholder(value: string, id: string): string {
-  return value.replaceAll("{ORDER_ID}", id);
-}
-
 function resolvePublicUrl(ctx: PolrContext, value: string): string {
-  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) return value;
-  if (!ctx.appUrl) {
-    throw PolrError.from(
-      "BAD_REQUEST",
-      POLR_ERROR_CODES.RETURN_URL_REQUIRED,
-      `Relative returnUrl "${value}" requires options.appUrl to be set`,
-    );
+  let url;
+  try {
+    url = new URL(value, ctx.appUrl);
+  } catch {
+    throw PolrError.from("BAD_REQUEST", POLR_ERROR_CODES.RETURN_URL_REQUIRED);
   }
-  return new URL(value, ctx.appUrl).toString();
+  if (!["http:", "https:"].includes(url.protocol) || url.username || url.password)
+    throw PolrError.from("BAD_REQUEST", POLR_ERROR_CODES.INVALID_INPUT);
+  return url.href;
 }
-
-export { resolveShippingForOrder as _resolveShippingForOrder };

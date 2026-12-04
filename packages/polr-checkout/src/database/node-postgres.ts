@@ -12,7 +12,9 @@ function isPool(value: NodePostgresDatabaseInput): value is Pool {
   return typeof value === "object" && value !== null && "query" in value && "end" in value;
 }
 
-export function nodePostgresDatabase(input: NodePostgresDatabaseInput): PolrDatabaseAdapter {
+export function nodePostgresDatabase(
+  input: NodePostgresDatabaseInput,
+): PolrDatabaseAdapter & { pool: Pool } {
   const client =
     typeof input === "string"
       ? new pg.Pool({ connectionString: input })
@@ -20,5 +22,5 @@ export function nodePostgresDatabase(input: NodePostgresDatabaseInput): PolrData
         ? input
         : new pg.Pool(input);
 
-  return drizzleDatabase(drizzle(client, { schema }) as PolrDatabase);
+  return { ...drizzleDatabase(drizzle(client, { schema }) as PolrDatabase), pool: client };
 }

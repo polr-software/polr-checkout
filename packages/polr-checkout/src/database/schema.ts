@@ -1,4 +1,7 @@
+import { sql } from "drizzle-orm";
 import {
+  boolean,
+  check,
   index,
   integer,
   jsonb,
@@ -26,6 +29,11 @@ const updatedAt = timestamp("updated_at")
   .$defaultFn(() => new Date())
   .$onUpdateFn(() => new Date());
 
+export const providerAccount = pgTable("provider_account", {
+  providerId: text("provider_id").primaryKey(),
+  accountId: text("account_id").notNull().unique(),
+});
+
 export const order = pgTable(
   "order",
   {
@@ -34,6 +42,16 @@ export const order = pgTable(
 
     amount: integer("amount").notNull(),
     subtotal: integer("subtotal").notNull(),
+    idempotencyKey: text("idempotency_key"),
+    requestHash: text("request_hash"),
+    dispatch: text("dispatch"),
+    providerOptions: jsonb("provider_options").$type<Record<string, unknown>>(),
+    statusUrl: text("status_url"),
+    cancelledAt: timestamp("cancelled_at"),
+    cancelReason: text("cancel_reason"),
+    paidHookPending: boolean("paid_hook_pending").notNull().default(false),
+    refundHookId: text("refund_hook_id"),
+    providerReturnedAt: timestamp("provider_returned_at"),
     refundedAmount: integer("refunded_amount").notNull().default(0),
     currency: text("currency").notNull(),
     description: text("description").notNull(),
@@ -58,8 +76,18 @@ export const order = pgTable(
     updatedAt,
   },
   (table) => [
+    uniqueIndex("polr_order_request_idx").on(table.providerId, table.idempotencyKey),
+    check(
+      "polr_order_amounts",
+      sql`${table.amount} > 0 and ${table.subtotal} > 0 and ${table.refundedAmount} between 0 and ${table.amount}`,
+    ),
+    check(
+      "polr_order_status",
+      sql`${table.status} in ('pending','paid','failed','returned','cancelled','expired','partially_refunded','refunded')`,
+    ),
+    index("polr_order_page_idx").on(table.providerId, table.createdAt, table.id),
     index("polr_order_status_created_idx").on(table.status, table.createdAt),
-    index("polr_order_provider_idx").on(table.providerId, table.providerTransactionId),
+    uniqueIndex("polr_order_provider_idx").on(table.providerId, table.providerTransactionId),
   ],
 );
 
@@ -67,7 +95,13 @@ export const refund = pgTable(
   "refund",
   {
     id: text("id").primaryKey(),
-    orderId: text("order_id").notNull(),
+    orderId: text("order_id")
+      .notNull()
+      .references(() => order.id),
+    idempotencyKey: text("idempotency_key"),
+    requestedAmount: text("requested_amount"),
+    dispatch: text("dispatch"),
+    statusUrl: text("status_url"),
     providerId: text("provider_id").notNull(),
 
     amount: integer("amount").notNull(),
@@ -81,6 +115,13 @@ export const refund = pgTable(
     updatedAt,
   },
   (table) => [
+    uniqueIndex("polr_refund_request_idx").on(table.providerId, table.idempotencyKey),
+    uniqueIndex("polr_refund_pending_local_idx")
+      .on(table.orderId)
+      .where(sql`${table.status} = 'pending' and ${table.idempotencyKey} is not null`),
+    check("polr_refund_amount", sql`${table.amount} > 0`),
+    check("polr_refund_status", sql`${table.status} in ('pending','completed','rejected')`),
+    index("polr_refund_page_idx").on(table.providerId, table.createdAt, table.id),
     index("polr_refund_order_idx").on(table.orderId),
     index("polr_refund_status_idx").on(table.status),
   ],

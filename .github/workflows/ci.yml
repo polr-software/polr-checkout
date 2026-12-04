@@ -1,12 +1,15 @@
 name: CI
-
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
 
 jobs:
-  build:
+  verify:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -15,8 +18,37 @@ jobs:
           node-version: 22
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: 1.3.13
-      - run: bun install
+          bun-version-file: package.json
+      - run: bun install --frozen-lockfile
+      - run: bun run format:check
+      - run: bun run lint
       - run: bun run typecheck
       - run: bun run test:unit
       - run: bun run build
+      - name: Pack and test the npm artifacts
+        run: |
+          mkdir -p "$RUNNER_TEMP/packages" "$RUNNER_TEMP/consumer"
+          for pkg in packages/*; do
+            (cd "$pkg" && bun pm pack --destination "$RUNNER_TEMP/packages")
+          done
+          cp test/consumer.mts packages/przelewy24/test/worker.mjs "$RUNNER_TEMP/consumer"
+          cd "$RUNNER_TEMP/consumer"
+          npm init -y
+          npm install --ignore-scripts --omit=optional "$RUNNER_TEMP"/packages/*.tgz
+          node --input-type=module -e "import '@polr-software/checkout'; import '@polr-software/przelewy24'"
+          npm install --ignore-scripts @neondatabase/serverless@1
+          node --input-type=module -e "import { neonHttpDatabase } from '@polr-software/checkout/database/neon-http'; neonHttpDatabase('postgres://unused:unused@local.invalid/test')"
+          npm install --ignore-scripts pg@8 @types/node@22
+          "$GITHUB_WORKSPACE/node_modules/.bin/tsc" --noEmit --types node --skipLibCheck --module nodenext --target es2022 consumer.mts
+          node --experimental-strip-types consumer.mts
+      - run: docker compose -f compose.test.yml up -d --wait
+      - run: bun run test:integration
+        env:
+          POLR_TEST_WORKER_ENTRY: ${{ runner.temp }}/consumer/worker.mjs
+      - if: always()
+        run: docker compose -f compose.test.yml down
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-packages
+          path: ${{ runner.temp }}/packages/*.tgz
+          if-no-files-found: error

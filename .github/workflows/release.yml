@@ -1,49 +1,47 @@
 name: Release
-
 on:
   push:
-    tags:
-      - "v*"
+    tags: ["v*"]
 
 permissions:
   contents: read
 
 jobs:
+  verify:
+    uses: ./.github/workflows/ci.yml
   publish:
+    needs: verify
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     steps:
-      - uses: actions/checkout@v5
-
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-packages
       - uses: actions/setup-node@v5
         with:
-          node-version: 22
-          registry-url: "https://registry.npmjs.org"
-          scope: "@polr-software"
-
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.3.13
-
-      - name: Install
-        run: bun install
-
-      - name: Typecheck
-        run: bun run typecheck
-
-      - name: Test
-        run: bun run test:unit
-
-      - name: Build
-        run: bun run build
-
-      - name: Publish @polr-software/checkout
-        working-directory: packages/polr-checkout/dist
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: npm publish --access public
-
-      - name: Publish @polr-software/przelewy24
-        working-directory: packages/przelewy24/dist
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: npm publish --access public
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - name: Check both versions before publishing
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          for package in checkout przelewy24; do
+            manifest=$(tar -xOf "polr-software-$package-$version.tgz" package/package.json)
+            jq -e --arg name "@polr-software/$package" --arg version "$version" \
+              '.name == $name and .version == $version' <<< "$manifest" >/dev/null
+          done
+      - name: Publish the tested tarballs in dependency order
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          for package in checkout przelewy24; do
+            artifact="polr-software-$package-$version.tgz"
+            name="@polr-software/$package"
+            code=$(curl --silent --show-error --output metadata.json --write-out '%{http_code}' "https://registry.npmjs.org/$name/$version")
+            case "$code" in
+              404) npm publish "$artifact" --access public ;;
+              200) test "sha512-$(openssl dgst -sha512 -binary "$artifact" | openssl base64 -A)" = "$(jq -r .dist.integrity metadata.json)" ;;
+              *) echo "Registry returned HTTP $code for $name" >&2; exit 1 ;;
+            esac
+          done

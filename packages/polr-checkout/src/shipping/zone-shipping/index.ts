@@ -23,8 +23,8 @@ export interface ZoneShippingOptions {
   geocoder?: Geocoder;
   /**
    * What to do when the address falls outside every zone.
-   * - `"reject"` — return a non-deliverable `ShippingResult` (default)
-   * - `"fallback"` — return the configured `fallback` rate
+   * - `"reject"` - return a non-deliverable `ShippingResult` (default)
+   * - `"fallback"` - return the configured `fallback` rate
    */
   onOutOfZone?: "reject" | "fallback";
   fallback?: { amount: number; label: string };

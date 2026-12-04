@@ -6,8 +6,6 @@ import { refundNotificationSign } from "../sign";
 
 function createProvider() {
   const client: Przelewy24Client = {
-    apiUrl: "https://sandbox.przelewy24.pl/api/v1",
-    authHeader: () => "Basic test",
     fetch: vi.fn(),
     trnRequestUrl: (token) => `https://sandbox.przelewy24.pl/trnRequest/${token}`,
   };
@@ -53,7 +51,7 @@ describe("Przelewy24 refund notification", () => {
       currency: "PLN",
       kind: "refund",
       orderId: "order_1",
-      providerEventId: "refund:rfn_1:0",
+      providerEventId: "refund:987:rfn_1:0",
       providerTransactionId: "987",
       refundId: "rfn_1",
       status: "completed",
@@ -68,7 +66,7 @@ describe("Przelewy24 refund notification", () => {
 
     expect(notification).toMatchObject({
       kind: "refund",
-      providerEventId: "refund:rfn_1:1",
+      providerEventId: "refund:987:rfn_1:1",
       status: "rejected",
     });
   });

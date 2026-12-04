@@ -1,6 +1,6 @@
 {
   "name": "@polr-software/checkout",
-  "version": "0.0.7",
+  "version": "0.1.0",
   "description": "One-shot payments kit for TypeScript apps",
   "publishConfig": {
     "access": "public"
@@ -21,59 +21,44 @@
     "dist"
   ],
   "type": "module",
-  "main": "./src/index.ts",
-  "types": "./src/index.ts",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "exports": {
     ".": {
-      "polr-source": "./src/index.ts",
-      "types": "./src/index.ts",
-      "default": "./src/index.ts"
-    },
-    "./handlers/next": {
-      "polr-source": "./src/handlers/next.ts",
-      "types": "./src/handlers/next.ts",
-      "default": "./src/handlers/next.ts"
-    },
-    "./client": {
-      "polr-source": "./src/client/index.ts",
-      "types": "./src/client/index.ts",
-      "default": "./src/client/index.ts"
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
     },
     "./database": {
-      "polr-source": "./src/database/index.ts",
-      "types": "./src/database/index.ts",
-      "default": "./src/database/index.ts"
+      "types": "./dist/database/index.d.ts",
+      "default": "./dist/database/index.js"
     },
     "./database/neon-http": {
-      "polr-source": "./src/database/neon-http.ts",
-      "types": "./src/database/neon-http.ts",
-      "default": "./src/database/neon-http.ts"
+      "types": "./dist/database/neon-http.d.ts",
+      "default": "./dist/database/neon-http.js"
     },
     "./database/node-postgres": {
-      "polr-source": "./src/database/node-postgres.ts",
-      "types": "./src/database/node-postgres.ts",
-      "default": "./src/database/node-postgres.ts"
+      "types": "./dist/database/node-postgres.d.ts",
+      "default": "./dist/database/node-postgres.js"
     },
-    "./migrations/neon-http": {
-      "polr-source": "./src/migrations/neon-http.ts",
-      "types": "./src/migrations/neon-http.ts",
-      "default": "./src/migrations/neon-http.ts"
+    "./handlers/next": {
+      "types": "./dist/handlers/next.d.ts",
+      "default": "./dist/handlers/next.js"
     },
     "./migrations/node-postgres": {
-      "polr-source": "./src/migrations/node-postgres.ts",
-      "types": "./src/migrations/node-postgres.ts",
-      "default": "./src/migrations/node-postgres.ts"
+      "types": "./dist/migrations/node-postgres.d.ts",
+      "default": "./dist/migrations/node-postgres.js"
+    },
+    "./shipping": {
+      "types": "./dist/shipping/index.d.ts",
+      "default": "./dist/shipping/index.js"
     }
   },
   "scripts": {
-    "build": "tsdown --config tsdown.config.ts",
-    "typecheck": "tsc --build",
+    "build": "tsdown",
     "db:generate": "drizzle-kit generate --config src/database/drizzle.config.ts"
   },
   "dependencies": {
-    "better-call": "^2.0.2",
-    "drizzle-orm": "^0.45.1",
-    "zod": "^4.0.0"
+    "drizzle-orm": "^0.45.1"
   },
   "peerDependencies": {
     "@neondatabase/serverless": "^1.1.0",
@@ -90,11 +75,7 @@
   "devDependencies": {
     "@neondatabase/serverless": "^1.1.0",
     "@types/pg": "^8.18.0",
-    "dotenv": "^17.3.1",
     "drizzle-kit": "^0.31.5",
-    "pg": "^8.20.0",
-    "tsdown": "^0.21.1",
-    "typescript": "^5.9.2",
-    "vitest": "^4.0.18"
+    "pg": "^8.20.0"
   }
 }

@@ -52,8 +52,8 @@ export interface NormalizedPaymentNotification {
   providerTransactionId: string;
   amount: number;
   currency: string;
+  originAmount?: number;
   providerMethodId?: string | number | null;
-  raw: Record<string, unknown>;
 }
 
 export interface NormalizedRefundNotification {
@@ -67,7 +67,6 @@ export interface NormalizedRefundNotification {
   amount: number;
   currency: string;
   status: "completed" | "rejected";
-  raw: Record<string, unknown>;
 }
 
 /** A provider notification, discriminated by `kind`. */
@@ -86,22 +85,28 @@ export interface ProviderSyncTransactionInput {
   currency: string;
   providerTransactionId?: string | null;
   providerData?: Record<string, unknown>;
-  closeIfUnpaid?: boolean;
 }
 
-export interface ProviderSyncTransactionResult {
-  status: "pending" | "paid" | "failed";
-  amount?: number;
-  currency?: string;
-  providerTransactionId?: string | null;
-  providerData?: Record<string, unknown>;
-  error?: string | null;
-}
+export type ProviderSyncTransactionResult =
+  | { status: "missing" | "pending" }
+  | {
+      status: "paid" | "requires_verification";
+      amount: number;
+      currency: string;
+      providerTransactionId: string;
+      providerData?: Record<string, unknown>;
+    }
+  | {
+      status: "returned" | "failed";
+      error?: string | null;
+      providerTransactionId?: string | null;
+      providerData?: Record<string, unknown>;
+    };
 
 export interface ProviderRefundInput {
   orderId: string;
   providerTransactionId: string;
-  /** polr-generated id, sent to the provider for idempotency (P24 `refundsUuid`). */
+  /** polr-generated id, sent to the provider for reconciliation (P24 `refundsUuid`). */
   refundId: string;
   amount: number;
   currency: string;
@@ -117,6 +122,9 @@ export interface ProviderRefundResult {
 }
 
 export interface ProviderSyncRefundInput {
+  orderAmount: number;
+  amount: number;
+  currency: string;
   orderId: string;
   providerTransactionId: string;
   refundId: string;
@@ -138,7 +146,10 @@ export interface ProviderCheckResult {
 export interface PaymentProvider {
   readonly id: string;
   readonly name: string;
+  /** Stable non-secret identity of the merchant, POS and environment behind the webhook alias. */
+  readonly accountId?: string;
 
+  /** Only PROVIDER_REQUEST_REJECTED declares a definitive failure. Other errors require reconciliation. */
   createTransaction(input: ProviderTransactionInput): Promise<ProviderTransactionResult>;
 
   parseNotification(input: {

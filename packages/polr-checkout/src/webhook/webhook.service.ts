@@ -1,13 +1,7 @@
 import type { PolrContext } from "../core/context";
 import { PolrError, POLR_ERROR_CODES } from "../core/errors";
-import { generateId } from "../core/utils";
-import {
-  applyRefundResolution,
-  emitEvent,
-  markOrderFailed,
-  processProviderPaidOrder,
-  toEventPayload,
-} from "../order/order.service";
+import { processProviderPaidOrder, getOrder } from "../order/order.service";
+import { applyRefundResolution } from "../refund/refund.service";
 import type {
   NormalizedNotification,
   NormalizedPaymentNotification,
@@ -17,11 +11,10 @@ import type {
 export interface HandleWebhookInput {
   body: string;
   headers: Record<string, string>;
-  providerId: string;
 }
 
 function errorDetail(error: unknown): string {
-  return error instanceof Error ? (error.stack ?? error.message) : String(error);
+  return error instanceof PolrError ? error.code : "PROCESSING_FAILED";
 }
 
 async function processNotification(
@@ -38,51 +31,13 @@ async function processPaymentNotification(
   ctx: PolrContext,
   notification: NormalizedPaymentNotification,
 ): Promise<void> {
-  const existing = await ctx.store.getOrder(notification.orderId);
-  if (!existing) {
-    throw PolrError.from("NOT_FOUND", POLR_ERROR_CODES.ORDER_NOT_FOUND);
-  }
-
-  if (existing.amount !== notification.amount) {
-    throw PolrError.from(
-      "CONFLICT",
-      POLR_ERROR_CODES.ORDER_AMOUNT_MISMATCH,
-      `Notification amount ${notification.amount} does not match order amount ${existing.amount}`,
-    );
-  }
-  if (existing.currency.toUpperCase() !== notification.currency.toUpperCase()) {
-    throw PolrError.from(
-      "CONFLICT",
-      POLR_ERROR_CODES.ORDER_CURRENCY_MISMATCH,
-      `Notification currency ${notification.currency} does not match order currency ${existing.currency}`,
-    );
-  }
-
-  if (existing.status === "paid") {
-    ctx.logger.info({ orderId: existing.id }, "order already paid, retrying fulfillment hook");
-    await processProviderPaidOrder(ctx, {
-      amount: notification.amount,
-      currency: notification.currency,
-      id: notification.orderId,
-      providerTransactionId: notification.providerTransactionId,
-    });
-    return;
-  }
-
-  if (existing.status !== "pending") {
-    throw PolrError.from(
-      "CONFLICT",
-      POLR_ERROR_CODES.ORDER_INVALID_STATE,
-      `Order ${existing.id} is ${existing.status}`,
-    );
-  }
-
+  if (notification.originAmount !== undefined && notification.originAmount !== notification.amount)
+    throw PolrError.from("CONFLICT", POLR_ERROR_CODES.ORDER_AMOUNT_MISMATCH);
   await processProviderPaidOrder(ctx, {
     amount: notification.amount,
     currency: notification.currency,
     id: notification.orderId,
     providerData: {
-      lastNotification: notification.raw,
       providerMethodId: notification.providerMethodId ?? null,
     },
     providerTransactionId: notification.providerTransactionId,
@@ -93,7 +48,7 @@ async function processRefundNotification(
   ctx: PolrContext,
   notification: NormalizedRefundNotification,
 ): Promise<void> {
-  const order = await ctx.store.getOrder(notification.orderId);
+  const order = await getOrder(ctx, notification.orderId);
   if (!order) {
     throw PolrError.from("NOT_FOUND", POLR_ERROR_CODES.ORDER_NOT_FOUND);
   }
@@ -105,111 +60,105 @@ async function processRefundNotification(
     );
   }
 
-  const existing = await ctx.store.getRefund(notification.refundId);
-  if (!existing) {
-    // Refund initiated outside polr (e.g. the Przelewy24 panel) — reconcile it.
-    await ctx.store.createRefund({
-      id: notification.refundId,
+  if (
+    !order.paidAt ||
+    order.providerTransactionId !== notification.providerTransactionId ||
+    !Number.isSafeInteger(notification.amount) ||
+    notification.amount <= 0 ||
+    notification.amount > order.amount
+  ) {
+    throw PolrError.from("CONFLICT", POLR_ERROR_CODES.ORDER_INVALID_STATE);
+  }
+  let refund = await ctx.store.getRefund(notification.refundId);
+  if (!refund || (refund.orderId !== order.id && !refund.idempotencyKey)) {
+    const externalId = JSON.stringify([
+      ctx.provider.id,
+      notification.providerTransactionId,
+      notification.refundId,
+    ]);
+    refund = await ctx.store.createRefund({
+      id: externalId,
       orderId: order.id,
-      providerId: ctx.provider.id,
+      providerId: order.providerId,
       amount: notification.amount,
       currency: notification.currency,
       reason: null,
       status: "pending",
+      providerData: { notificationStatus: notification.status },
     });
   }
-
-  await applyRefundResolution(ctx, {
-    refundId: notification.refundId,
-    status: notification.status,
-    providerData: { lastRefundNotification: notification.raw },
-  });
+  if (
+    refund.providerId !== order.providerId ||
+    refund.orderId !== order.id ||
+    refund.amount !== notification.amount ||
+    refund.currency !== order.currency
+  ) {
+    throw PolrError.from("CONFLICT", POLR_ERROR_CODES.ORDER_INVALID_STATE);
+  }
+  await applyRefundResolution(ctx, { refundId: refund.id, status: notification.status });
 }
 
-async function failWebhookOrder(
-  ctx: PolrContext,
-  input: { error: unknown; orderId: string },
-): Promise<void> {
-  const existing = await ctx.store.getOrder(input.orderId);
-  if (!existing || existing.status === "paid") return;
-
-  const failed = await markOrderFailed(ctx, {
-    error: errorDetail(input.error),
-    id: input.orderId,
+export async function handleWebhook(ctx: PolrContext, input: HandleWebhookInput): Promise<void> {
+  const traceId = crypto.randomUUID();
+  const startTime = Date.now();
+  const notification = await ctx.provider.parseNotification({
+    body: input.body,
+    headers: input.headers,
   });
+  ctx.logger.info(
+    { orderId: notification.orderId, providerEventId: notification.providerEventId, traceId },
+    "webhook received",
+  );
 
-  if (failed) {
-    await emitEvent(ctx, "order.failed", {
-      error: errorDetail(input.error),
-      order: toEventPayload(failed),
-    });
-  }
-}
-
-export async function handleWebhook(
-  ctx: PolrContext,
-  input: HandleWebhookInput,
-): Promise<{ received: true }> {
-  if (input.providerId !== ctx.provider.id) {
-    throw PolrError.from(
-      "BAD_REQUEST",
-      POLR_ERROR_CODES.PROVIDER_ID_MISMATCH,
-      `Webhook provider "${input.providerId}" does not match "${ctx.provider.id}"`,
-    );
-  }
-
-  return ctx.logger.trace.run("wh", async () => {
-    const traceId = generateId("wh", 12);
-    const startTime = Date.now();
-    const notification = await ctx.provider.parseNotification({
-      body: input.body,
-      headers: input.headers,
-    });
+  await ctx.ensureAccount();
+  const shouldProcess = await ctx.store.beginWebhookEvent({
+    payload: {
+      orderId: notification.orderId,
+      transactionId: notification.providerTransactionId,
+      ...(notification.kind === "payment" ? { originAmount: notification.originAmount } : {}),
+      amount: notification.amount,
+      currency: notification.currency,
+    },
+    providerEventId: notification.providerEventId,
+    providerId: ctx.provider.id,
+    traceId,
+    type: `${ctx.provider.id}.notification`,
+  });
+  if (shouldProcess === "busy")
+    throw PolrError.from("SERVICE_UNAVAILABLE", POLR_ERROR_CODES.OPERATION_BUSY);
+  if (shouldProcess === "processed") {
     ctx.logger.info(
-      { orderId: notification.orderId, providerEventId: notification.providerEventId, traceId },
-      "webhook received",
+      { providerEventId: notification.providerEventId, traceId },
+      "webhook skipped (duplicate)",
     );
+    return;
+  }
 
-    const shouldProcess = await ctx.store.beginWebhookEvent({
-      payload: notification.raw,
+  try {
+    await processNotification(ctx, notification);
+    const finished = await ctx.store.finishWebhookEvent({
+      traceId,
       providerEventId: notification.providerEventId,
       providerId: ctx.provider.id,
-      traceId,
-      type: `${ctx.provider.id}.notification`,
+      status: "processed",
     });
-    if (!shouldProcess) {
-      ctx.logger.info(
-        { providerEventId: notification.providerEventId, traceId },
-        "webhook skipped (duplicate)",
-      );
-      return { received: true };
-    }
-
-    try {
-      await processNotification(ctx, notification);
-      await ctx.store.finishWebhookEvent({
-        providerEventId: notification.providerEventId,
-        providerId: ctx.provider.id,
-        status: "processed",
-      });
-      ctx.logger.info(
-        { duration: Date.now() - startTime, orderId: notification.orderId, traceId },
-        "webhook processed",
-      );
-    } catch (error) {
-      ctx.logger.error({ err: error, orderId: notification.orderId, traceId }, "webhook failed");
-      await ctx.store.finishWebhookEvent({
-        error: errorDetail(error),
-        providerEventId: notification.providerEventId,
-        providerId: ctx.provider.id,
-        status: "failed",
-      });
-      if (notification.kind === "payment") {
-        await failWebhookOrder(ctx, { error, orderId: notification.orderId });
-      }
-      throw error;
-    }
-
-    return { received: true };
-  });
+    if (!finished) throw PolrError.from("SERVICE_UNAVAILABLE", POLR_ERROR_CODES.OPERATION_BUSY);
+    ctx.logger.info(
+      { duration: Date.now() - startTime, orderId: notification.orderId, traceId },
+      "webhook processed",
+    );
+  } catch (error) {
+    ctx.logger.error(
+      { error: errorDetail(error), orderId: notification.orderId, traceId },
+      "webhook failed",
+    );
+    await ctx.store.finishWebhookEvent({
+      error: errorDetail(error),
+      traceId,
+      providerEventId: notification.providerEventId,
+      providerId: ctx.provider.id,
+      status: "failed",
+    });
+    throw error;
+  }
 }

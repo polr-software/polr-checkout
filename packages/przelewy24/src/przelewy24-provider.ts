@@ -68,6 +68,8 @@ const DEFAULT_DEFAULTS: Required<Przelewy24Defaults> = {
   regulationAccept: false,
 };
 
+const supportedLanguages = new Set("bg cs de en es fr hr hu it nl pl pt se sk ro".split(" "));
+
 const FIELD_LIMITS = {
   description: 1024,
   email: 50,
@@ -121,10 +123,8 @@ interface RawRefundNotification {
   orderId: number;
   sessionId: string;
   refundsUuid: string;
-  requestId?: string;
   amount: number;
   currency: string;
-  timestamp?: number;
   status: number;
   sign: string;
 }
@@ -188,74 +188,52 @@ function parseJsonObject(body: string): Record<string, unknown> {
   return parsed;
 }
 
-function assertRequiredFields(parsed: Record<string, unknown>, required: readonly string[]): void {
-  for (const key of required) {
-    if (parsed[key] === undefined) {
-      throw PolrError.from(
-        "BAD_REQUEST",
-        POLR_ERROR_CODES.PROVIDER_WEBHOOK_INVALID,
-        `Missing field "${key}"`,
-      );
-    }
-  }
+function integer(fields: Record<string, unknown>, key: string, min = 1): number {
+  const value = fields[key];
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < min)
+    throw PolrError.from("BAD_REQUEST", POLR_ERROR_CODES.PROVIDER_WEBHOOK_INVALID);
+  return value;
 }
 
-function isRefundNotificationPayload(parsed: Record<string, unknown>): boolean {
-  return parsed.refundsUuid !== undefined || parsed.requestId !== undefined;
+function stringField(fields: Record<string, unknown>, key: string): string {
+  const value = fields[key];
+  if (typeof value !== "string" || (!value && key !== "statement"))
+    throw PolrError.from("BAD_REQUEST", POLR_ERROR_CODES.PROVIDER_WEBHOOK_INVALID);
+  return value;
 }
 
-function parsePaymentNotificationPayload(parsed: Record<string, unknown>): RawNotification {
-  assertRequiredFields(parsed, [
-    "merchantId",
-    "posId",
-    "sessionId",
-    "amount",
-    "originAmount",
-    "currency",
-    "orderId",
-    "methodId",
-    "statement",
-    "sign",
-  ]);
-
+function parsePaymentNotificationPayload(fields: Record<string, unknown>): RawNotification {
   return {
-    merchantId: Number(parsed.merchantId),
-    posId: Number(parsed.posId),
-    sessionId: String(parsed.sessionId),
-    amount: Number(parsed.amount),
-    originAmount: Number(parsed.originAmount),
-    currency: String(parsed.currency),
-    orderId: Number(parsed.orderId),
-    methodId: Number(parsed.methodId),
-    statement: String(parsed.statement),
-    sign: String(parsed.sign),
+    merchantId: integer(fields, "merchantId"),
+    posId: integer(fields, "posId"),
+    sessionId: stringField(fields, "sessionId"),
+    amount: integer(fields, "amount"),
+    originAmount: integer(fields, "originAmount"),
+    currency: stringField(fields, "currency"),
+    orderId: integer(fields, "orderId"),
+    methodId: integer(fields, "methodId"),
+    statement: stringField(fields, "statement"),
+    sign: stringField(fields, "sign"),
   };
 }
 
-function parseRefundNotificationPayload(parsed: Record<string, unknown>): RawRefundNotification {
-  assertRequiredFields(parsed, [
-    "merchantId",
-    "orderId",
-    "sessionId",
-    "refundsUuid",
-    "amount",
-    "currency",
-    "status",
-    "sign",
-  ]);
-
+function parseRefundNotificationPayload(fields: Record<string, unknown>): RawRefundNotification {
   return {
-    merchantId: Number(parsed.merchantId),
-    orderId: Number(parsed.orderId),
-    sessionId: String(parsed.sessionId),
-    refundsUuid: String(parsed.refundsUuid),
-    requestId: parsed.requestId !== undefined ? String(parsed.requestId) : undefined,
-    amount: Number(parsed.amount),
-    currency: String(parsed.currency),
-    timestamp: parsed.timestamp !== undefined ? Number(parsed.timestamp) : undefined,
-    status: Number(parsed.status),
-    sign: String(parsed.sign),
+    merchantId: integer(fields, "merchantId"),
+    orderId: integer(fields, "orderId"),
+    sessionId: stringField(fields, "sessionId"),
+    refundsUuid: stringField(fields, "refundsUuid"),
+    amount: integer(fields, "amount"),
+    currency: stringField(fields, "currency"),
+    status: integer(fields, "status", 0),
+    sign: stringField(fields, "sign"),
   };
+}
+
+function validCallbackUrl(value: string) {
+  if (!URL.canParse(value) || value.length > 250) return false;
+  const url = new URL(value);
+  return ["http:", "https:"].includes(url.protocol) && !url.username && !url.password;
 }
 
 async function buildRegisterBody(
@@ -275,7 +253,37 @@ async function buildRegisterBody(
   const waitForResult = overrides.waitForResult ?? defaults.waitForResult;
   const regulationAccept = overrides.regulationAccept ?? defaults.regulationAccept;
 
-  const cart = buildCart(input);
+  if (
+    !Number.isInteger(timeLimit) ||
+    timeLimit < 0 ||
+    timeLimit > 99 ||
+    !Number.isSafeInteger(channel) ||
+    channel < 0 ||
+    !supportedLanguages.has(language) ||
+    !["UTF-8", "ISO-8859-2", "Windows-1250"].includes(encoding) ||
+    !/^[A-Z]{2}$/.test(input.customer.address?.country ?? country) ||
+    !input.description.trim() ||
+    input.description.length > 1024 ||
+    !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(input.customer.email) ||
+    input.customer.email.length > 50 ||
+    [input.statusUrl, input.returnUrl].some((url) => !validCallbackUrl(url)) ||
+    (overrides.transferLabel !== undefined &&
+      (typeof overrides.transferLabel !== "string" ||
+        !/^[a-zA-Z0-9 \u0105\u0107\u0119\u0142\u0144\u00f3\u015b\u017a\u017c\u0104\u0106\u0118\u0141\u0143\u00d3\u015a\u0179\u017b./\\:-]{1,20}$/u.test(
+          overrides.transferLabel,
+        ))) ||
+    (overrides.method !== undefined &&
+      (!Number.isSafeInteger(overrides.method) || overrides.method <= 0)) ||
+    typeof waitForResult !== "boolean" ||
+    typeof regulationAccept !== "boolean"
+  ) {
+    throw PolrError.from(
+      "BAD_REQUEST",
+      POLR_ERROR_CODES.PROVIDER_REQUEST_REJECTED,
+      "Invalid P24 registration parameters",
+    );
+  }
+  const cart = buildCart(input, String(options.merchantId));
 
   const customer = input.customer;
   const address = customer.address;
@@ -316,9 +324,14 @@ async function buildRegisterBody(
   });
 }
 
-function buildCart(input: ProviderTransactionInput): Array<Record<string, unknown>> {
-  const items = input.items.map((item) => ({
-    sellerId: item.id ?? "default",
+function buildCart(
+  input: ProviderTransactionInput,
+  sellerId: string,
+): Array<Record<string, unknown>> {
+  const items = input.items.map((item, i) => ({
+    sellerId,
+    number: item.id ?? String(i + 1),
+    description: item.name,
     sellerCategory: "general",
     name: item.name,
     quantity: item.quantity,
@@ -326,7 +339,9 @@ function buildCart(input: ProviderTransactionInput): Array<Record<string, unknow
   }));
   if (input.shipping) {
     items.push({
-      sellerId: "shipping",
+      sellerId,
+      number: "shipping",
+      description: input.shipping.label,
       sellerCategory: "shipping",
       name: input.shipping.label,
       quantity: 1,
@@ -340,60 +355,41 @@ function omitUndefined<T extends Record<string, unknown>>(value: T): Record<stri
   return Object.fromEntries(Object.entries(value).filter(([, v]) => v !== undefined));
 }
 
-function getEnvironment(mode: Przelewy24Mode): string {
-  return mode === "sandbox" ? "sandbox" : "live";
-}
-
-function buildSyncProviderData(
-  transaction: TransactionBySessionIdResponse["data"],
-): Record<string, unknown> {
-  return {
-    lastStatusCheck: transaction,
-    providerMethodId: transaction.paymentMethod ?? null,
-  };
-}
-
 function mapTransactionStatus(
   input: ProviderSyncTransactionInput,
-  transaction: TransactionBySessionIdResponse["data"] | null,
+  transaction: TransactionBySessionIdResponse["data"],
 ): ProviderSyncTransactionResult {
-  if (!transaction) {
-    return { status: "pending" };
+  if (
+    !transaction ||
+    transaction.sessionId !== input.orderId ||
+    transaction.amount !== input.amount ||
+    transaction.currency !== input.currency
+  ) {
+    throw PolrError.from("BAD_GATEWAY", POLR_ERROR_CODES.PROVIDER_VERIFY_FAILED);
   }
-
-  const providerData = buildSyncProviderData(transaction);
-
-  if (transaction.status === 2) {
-    return {
-      amount: transaction.amount,
-      currency: transaction.currency,
-      providerData,
-      providerTransactionId: String(transaction.orderId),
-      status: "paid",
-    };
+  if (transaction.status === 0) return { status: "pending" };
+  if (
+    !Number.isSafeInteger(transaction.orderId) ||
+    transaction.orderId <= 0 ||
+    (input.providerTransactionId && input.providerTransactionId !== String(transaction.orderId))
+  ) {
+    throw PolrError.from("BAD_GATEWAY", POLR_ERROR_CODES.PROVIDER_VERIFY_FAILED);
   }
-
-  if (transaction.status === 3) {
-    return {
-      providerData,
-      providerTransactionId: String(transaction.orderId),
-      error: "Przelewy24 reported returned payment",
-      status: "failed",
-    };
+  const details = {
+    amount: transaction.amount,
+    currency: transaction.currency,
+    providerTransactionId: String(transaction.orderId),
+  };
+  switch (transaction.status) {
+    case 1:
+      return { ...details, status: "requires_verification" };
+    case 2:
+      return { ...details, status: "paid" };
+    case 3:
+      return { ...details, status: "returned", error: "Przelewy24 returned payment" };
+    default:
+      throw PolrError.from("BAD_GATEWAY", POLR_ERROR_CODES.PROVIDER_VERIFY_FAILED);
   }
-
-  if (transaction.status === 0 && input.closeIfUnpaid) {
-    return {
-      providerData,
-      providerTransactionId: Number.isFinite(transaction.orderId)
-        ? String(transaction.orderId)
-        : input.providerTransactionId,
-      error: "Przelewy24 reported no payment",
-      status: "failed",
-    };
-  }
-
-  return { providerData, status: "pending" };
 }
 
 export function createPrzelewy24Provider(
@@ -432,13 +428,20 @@ export function createPrzelewy24Provider(
 
     return {
       kind: "payment",
-      providerEventId: `${notification.sessionId}:${notification.orderId}`,
+      providerEventId: JSON.stringify([
+        "payment",
+        notification.sessionId,
+        notification.orderId,
+        notification.originAmount,
+        notification.amount,
+        notification.currency,
+      ]),
+      originAmount: notification.originAmount,
       orderId: notification.sessionId,
       providerTransactionId: String(notification.orderId),
       amount: notification.amount,
       currency: notification.currency,
       providerMethodId: notification.methodId,
-      raw: notification as unknown as Record<string, unknown>,
     };
   }
 
@@ -463,22 +466,25 @@ export function createPrzelewy24Provider(
       throw PolrError.from("UNAUTHORIZED", POLR_ERROR_CODES.PROVIDER_SIGNATURE_INVALID);
     }
 
+    if (notification.status !== 0 && notification.status !== 1)
+      throw PolrError.from("BAD_REQUEST", POLR_ERROR_CODES.PROVIDER_WEBHOOK_INVALID);
     return {
       kind: "refund",
-      providerEventId: `refund:${notification.refundsUuid}:${notification.status}`,
+      providerEventId: `refund:${notification.orderId}:${notification.refundsUuid}:${notification.status}`,
       orderId: notification.sessionId,
       providerTransactionId: String(notification.orderId),
       refundId: notification.refundsUuid,
       amount: notification.amount,
       currency: notification.currency,
       status: notification.status === 0 ? "completed" : "rejected",
-      raw: notification as unknown as Record<string, unknown>,
     };
   }
 
   return {
     id,
     name: "Przelewy24",
+
+    accountId: `przelewy24:${mode}:${merchantId}:${posId}`,
 
     async createTransaction(input): Promise<ProviderTransactionResult> {
       const body = await buildRegisterBody({ merchantId, posId, crcKey }, defaults, input);
@@ -487,7 +493,7 @@ export function createPrzelewy24Provider(
         body,
       });
       const token = result.data?.token;
-      if (!token) {
+      if (typeof token !== "string" || !token.trim()) {
         throw PolrError.from("BAD_GATEWAY", POLR_ERROR_CODES.PROVIDER_TRANSACTION_FAILED);
       }
       return {
@@ -498,18 +504,24 @@ export function createPrzelewy24Provider(
 
     async parseNotification({ body }): Promise<NormalizedNotification> {
       const parsed = parseJsonObject(body);
-      if (isRefundNotificationPayload(parsed)) {
+      if ("refundsUuid" in parsed || "requestId" in parsed) {
         return parseRefundNotification(parseRefundNotificationPayload(parsed));
       }
       return parsePaymentNotification(parsePaymentNotificationPayload(parsed));
     },
 
     async refund(input: ProviderRefundInput): Promise<ProviderRefundResult> {
-      const orderIdNumber = Number(input.providerTransactionId);
-      if (!Number.isFinite(orderIdNumber)) {
+      if (input.statusUrl !== undefined && !validCallbackUrl(input.statusUrl))
         throw PolrError.from(
           "BAD_REQUEST",
-          POLR_ERROR_CODES.PROVIDER_REFUND_FAILED,
+          POLR_ERROR_CODES.PROVIDER_REQUEST_REJECTED,
+          "A public HTTP(S) refund callback URL is required",
+        );
+      const orderIdNumber = Number(input.providerTransactionId);
+      if (!Number.isSafeInteger(orderIdNumber) || orderIdNumber <= 0) {
+        throw PolrError.from(
+          "BAD_REQUEST",
+          POLR_ERROR_CODES.PROVIDER_REQUEST_REJECTED,
           `providerTransactionId is not numeric: ${input.providerTransactionId}`,
         );
       }
@@ -528,31 +540,22 @@ export function createPrzelewy24Provider(
         ],
       });
 
-      let result: RefundResponse;
-      try {
-        result = await client.fetch<RefundResponse>("/transaction/refund", {
-          method: "POST",
-          body,
-        });
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        throw PolrError.from("BAD_GATEWAY", POLR_ERROR_CODES.PROVIDER_REFUND_FAILED, message);
+      const result = await client.fetch<RefundResponse>("/transaction/refund", {
+        method: "POST",
+        body,
+      });
+      const item = result?.data?.[0];
+      if (
+        result?.data?.length !== 1 ||
+        !item ||
+        item.orderId !== orderIdNumber ||
+        item.sessionId !== input.orderId ||
+        item.amount !== input.amount ||
+        typeof item.status !== "boolean"
+      ) {
+        throw PolrError.from("BAD_GATEWAY", POLR_ERROR_CODES.PROVIDER_REFUND_FAILED);
       }
-
-      const item = result.data?.[0];
-      if (!item || item.status !== true) {
-        throw PolrError.from(
-          "BAD_GATEWAY",
-          POLR_ERROR_CODES.PROVIDER_REFUND_FAILED,
-          item?.message ?? "Przelewy24 refund was not accepted",
-        );
-      }
-
-      return {
-        refundId: input.refundId,
-        status: "pending",
-        providerData: { refundResponse: result.data },
-      };
+      return { refundId: input.refundId, status: item.status ? "pending" : "rejected" };
     },
 
     async syncRefund(input: ProviderSyncRefundInput): Promise<ProviderSyncRefundResult> {
@@ -561,24 +564,43 @@ export function createPrzelewy24Provider(
         { notFoundOk: true },
       );
 
-      const match = result?.data?.refunds?.find((entry) => entry.requestId === input.refundId);
+      if (result === null) return { status: "unknown" };
+      if (
+        !result.data ||
+        result.data.sessionId !== input.orderId ||
+        result.data.amount !== input.orderAmount ||
+        !Number.isSafeInteger(result.data.orderId) ||
+        result.data.orderId <= 0 ||
+        String(result.data.orderId) !== input.providerTransactionId ||
+        result.data.currency !== input.currency ||
+        !Array.isArray(result.data.refunds)
+      )
+        throw PolrError.from("BAD_GATEWAY", POLR_ERROR_CODES.PROVIDER_REFUND_FAILED);
+      const matches = result.data.refunds.filter((entry) => entry.requestId === input.refundId);
+      if (matches.length > 1)
+        throw PolrError.from("BAD_GATEWAY", POLR_ERROR_CODES.PROVIDER_REFUND_FAILED);
+      const [match] = matches;
       if (!match) {
         return { status: "unknown" };
       }
 
-      const providerData = { lastRefundCheck: match };
+      if (match.amount !== input.amount)
+        throw PolrError.from("CONFLICT", POLR_ERROR_CODES.ORDER_AMOUNT_MISMATCH);
+      const providerData = { status: match.status };
       if (match.status === 1) {
         return { amount: match.amount, providerData, status: "completed" };
       }
       if (match.status === 4) {
-        return { providerData, status: "rejected" };
+        return { amount: match.amount, providerData, status: "rejected" };
       }
+      if (match.status !== 2 && match.status !== 3)
+        throw PolrError.from("BAD_GATEWAY", POLR_ERROR_CODES.PROVIDER_REFUND_FAILED);
       return { providerData, status: "pending" };
     },
 
     async verifyTransaction(input: ProviderVerifyInput): Promise<void> {
       const orderIdNumber = Number(input.providerTransactionId);
-      if (!Number.isFinite(orderIdNumber)) {
+      if (!Number.isSafeInteger(orderIdNumber) || orderIdNumber <= 0) {
         throw PolrError.from(
           "BAD_REQUEST",
           POLR_ERROR_CODES.PROVIDER_VERIFY_FAILED,
@@ -586,7 +608,7 @@ export function createPrzelewy24Provider(
         );
       }
       try {
-        await client.fetch<VerifyResponse>("/transaction/verify", {
+        const result = await client.fetch<VerifyResponse>("/transaction/verify", {
           method: "PUT",
           body: {
             merchantId,
@@ -604,6 +626,8 @@ export function createPrzelewy24Provider(
             }),
           },
         });
+        if (result?.data?.status !== "success")
+          throw PolrError.from("BAD_GATEWAY", POLR_ERROR_CODES.PROVIDER_VERIFY_FAILED);
       } catch (error) {
         if (error instanceof PolrError) throw error;
         const message = error instanceof Error ? error.message : String(error);
@@ -621,41 +645,56 @@ export function createPrzelewy24Provider(
         },
       );
 
-      return mapTransactionStatus(input, result?.data ?? null);
+      return result === null ? { status: "missing" } : mapTransactionStatus(input, result.data);
     },
 
     async check(): Promise<ProviderCheckResult> {
-      const environment = getEnvironment(mode);
       try {
         // `/testAccess` returns `{data: true}` and has no `responseCode` field.
         const result = await client.fetch<{ data?: boolean }>("/testAccess", {
           skipResponseCode: true,
         });
         if (result?.data === true) {
-          return { ok: true, mode: environment };
+          return { ok: true, mode };
         }
         return {
           ok: false,
-          mode: environment,
-          error: `Unexpected /testAccess response: ${JSON.stringify(result)}`,
+          mode,
+          error: "Unexpected /testAccess response",
         };
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        return { ok: false, mode: environment, error: message };
+        return { ok: false, mode, error: message };
       }
     },
   };
 }
 
 export function przelewy24(options: Przelewy24Options): PolrProviderConfig {
-  if (!Number.isInteger(options.merchantId) || options.merchantId <= 0) {
+  if (options.mode !== undefined && options.mode !== "live" && options.mode !== "sandbox") {
+    throw PolrError.from(
+      "BAD_REQUEST",
+      POLR_ERROR_CODES.PROVIDER_INVALID_CONFIG,
+      "Unknown P24 environment",
+    );
+  }
+  if (
+    !Number.isSafeInteger(options.merchantId) ||
+    options.merchantId <= 0 ||
+    (options.posId !== undefined && (!Number.isSafeInteger(options.posId) || options.posId <= 0))
+  ) {
     throw PolrError.from(
       "BAD_REQUEST",
       POLR_ERROR_CODES.PROVIDER_INVALID_CONFIG,
       `przelewy24: merchantId must be a positive integer, got ${options.merchantId}`,
     );
   }
-  if (!options.crcKey || !options.apiKey) {
+  if (
+    typeof options.crcKey !== "string" ||
+    !options.crcKey.trim() ||
+    typeof options.apiKey !== "string" ||
+    !options.apiKey.trim()
+  ) {
     throw PolrError.from(
       "BAD_REQUEST",
       POLR_ERROR_CODES.PROVIDER_INVALID_CONFIG,

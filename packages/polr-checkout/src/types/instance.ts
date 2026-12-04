@@ -1,4 +1,3 @@
-import type { PolrContext } from "../core/context";
 import type {
   CancelOrderInput,
   CancelOrderResult,
@@ -7,17 +6,19 @@ import type {
   GetOrderResult,
   ListOrdersInput,
   ListOrdersResult,
-  ListRefundsInput,
-  ListRefundsResult,
-  RefundOrderInput,
-  RefundOrderResult,
   ResolveShippingInput,
   ResolveShippingResult,
   SyncOrderInput,
   SyncOrderResult,
-  SyncRefundInput,
 } from "../order/order.service";
-import type { StoredRefund } from "./models";
+import type {
+  GetRefundResult,
+  ListRefundsInput,
+  ListRefundsResult,
+  RefundOrderInput,
+  RefundOrderResult,
+  SyncRefundInput,
+} from "../refund/refund.service";
 import type { PolrOptions } from "./options";
 
 export interface PolrInstance<TOptions extends PolrOptions = PolrOptions> {
@@ -34,10 +35,8 @@ export interface PolrInstance<TOptions extends PolrOptions = PolrOptions> {
 
   /** Initiates a refund (full or partial) for a paid order. */
   refundOrder: (input: RefundOrderInput) => Promise<RefundOrderResult>;
-  getRefund: (id: string) => Promise<StoredRefund | null>;
+  getRefund: (id: string) => Promise<GetRefundResult | null>;
   listRefunds: (input?: ListRefundsInput) => Promise<ListRefundsResult>;
   /** Reconciles a pending refund with the payment provider. */
-  syncRefund: (input: SyncRefundInput) => Promise<StoredRefund | null>;
-
-  $context: Promise<PolrContext>;
+  syncRefund: (input: SyncRefundInput) => Promise<GetRefundResult | null>;
 }

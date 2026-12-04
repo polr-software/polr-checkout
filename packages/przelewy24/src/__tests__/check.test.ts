@@ -1,12 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 
 import type { Przelewy24Client } from "../przelewy24-client";
-import { createPrzelewy24Provider } from "../przelewy24-provider";
+import { createPrzelewy24Provider, przelewy24 } from "../przelewy24-provider";
 
 function createProvider(fetchImpl: Przelewy24Client["fetch"]) {
   const client: Przelewy24Client = {
-    apiUrl: "https://sandbox.przelewy24.pl/api/v1",
-    authHeader: () => "Basic test",
     fetch: fetchImpl,
     trnRequestUrl: (token) => `https://sandbox.przelewy24.pl/trnRequest/${token}`,
   };
@@ -18,6 +16,17 @@ function createProvider(fetchImpl: Przelewy24Client["fetch"]) {
 }
 
 describe("Przelewy24 check", () => {
+  it("rejects an invalid runtime mode before selecting the live API", () => {
+    expect(() =>
+      przelewy24({
+        merchantId: 123,
+        apiKey: "test",
+        crcKey: "crc",
+        // @ts-expect-error Runtime configuration can come from untyped JavaScript.
+        mode: "sandobx",
+      }),
+    ).toThrow("Unknown P24 environment");
+  });
   it("returns ok when /testAccess responds with data:true", async () => {
     const fetchImpl = vi.fn().mockResolvedValue({ data: true, error: "" });
     const { client, provider } = createProvider(fetchImpl);

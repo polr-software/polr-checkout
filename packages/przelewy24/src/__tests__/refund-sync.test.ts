@@ -5,8 +5,6 @@ import { createPrzelewy24Provider } from "../przelewy24-provider";
 
 function createProvider(response: unknown) {
   const client: Przelewy24Client = {
-    apiUrl: "https://sandbox.przelewy24.pl/api/v1",
-    authHeader: () => "Basic test",
     fetch: vi.fn().mockResolvedValue(response),
     trnRequestUrl: (token) => `https://sandbox.przelewy24.pl/trnRequest/${token}`,
   };
@@ -30,7 +28,14 @@ function infoResponse(status: number) {
   };
 }
 
-const input = { orderId: "order_1", providerTransactionId: "987", refundId: "rfn_1" };
+const input = {
+  orderAmount: 1000,
+  amount: 1000,
+  currency: "PLN",
+  orderId: "order_1",
+  providerTransactionId: "987",
+  refundId: "rfn_1",
+};
 
 describe("Przelewy24 syncRefund", () => {
   it("maps status 1 to completed", async () => {

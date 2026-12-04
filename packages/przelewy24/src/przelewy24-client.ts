@@ -12,9 +12,7 @@ export interface Przelewy24ClientOptions {
 }
 
 export interface Przelewy24Client {
-  apiUrl: string;
   trnRequestUrl: (token: string) => string;
-  authHeader: () => string;
   fetch: <TResponse>(
     path: string,
     init?: {
@@ -36,7 +34,7 @@ function modeBase(mode: Przelewy24Mode): string {
 
 interface Przelewy24ApiError {
   responseCode?: number;
-  error?: string;
+  error?: unknown;
   code?: number;
   data?: unknown;
 }
@@ -64,8 +62,6 @@ export function createPrzelewy24Client(options: Przelewy24ClientOptions): Przele
   const auth = `Basic ${base64Encode(`${options.posId}:${options.apiKey}`)}`;
 
   return {
-    apiUrl: base,
-    authHeader: () => auth,
     trnRequestUrl: (token) => `${trnBase}/${encodeURIComponent(token)}`,
     async fetch<TResponse>(
       path: string,
@@ -85,8 +81,18 @@ export function createPrzelewy24Client(options: Przelewy24ClientOptions): Przele
         },
         body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
         cache: "no-store",
+        redirect: "manual",
+        signal: AbortSignal.timeout(15000),
       });
 
+      if (response.status >= 300 && response.status < 400) {
+        await response.body?.cancel();
+        throw PolrError.from(
+          "BAD_GATEWAY",
+          POLR_ERROR_CODES.PROVIDER_TRANSACTION_FAILED,
+          "Unexpected P24 redirect",
+        );
+      }
       const text = await response.text();
       let data: unknown;
       try {
@@ -95,21 +101,45 @@ export function createPrzelewy24Client(options: Przelewy24ClientOptions): Przele
         throw PolrError.from(
           "BAD_GATEWAY",
           POLR_ERROR_CODES.PROVIDER_TRANSACTION_FAILED,
-          `Przelewy24 returned non-JSON response (${response.status}): ${text.slice(0, 256)}`,
+          `Przelewy24 returned non-JSON response (${response.status})`,
         );
       }
 
-      if (response.status === 404 && init.notFoundOk) {
+      const envelope = data as Przelewy24ApiError | null;
+      if (
+        response.status === 404 &&
+        init.notFoundOk &&
+        typeof envelope?.error === "string" &&
+        envelope.responseCode === 0 &&
+        envelope.error === "Transaction not found"
+      ) {
         return null as TResponse;
       }
-
-      const responseCodeOk =
-        init.skipResponseCode || (data as Przelewy24ApiError | null)?.responseCode === 0;
-      if (!response.ok || !responseCodeOk) {
+      if (
+        path === "/transaction/refund" &&
+        response.status === 409 &&
+        envelope?.code === 409 &&
+        Array.isArray(envelope.error)
+      ) {
+        return { data: envelope.error } as TResponse;
+      }
+      if (!response.ok || (!init.skipResponseCode && envelope?.responseCode !== 0)) {
+        const submission = path === "/transaction/register" || path === "/transaction/refund";
+        const denied =
+          submission &&
+          response.status === 401 &&
+          (envelope?.code === 401 || envelope?.responseCode === 401);
+        const invalid =
+          response.status === 400 &&
+          envelope?.code === 400 &&
+          ((path === "/transaction/register" && envelope.error === "Invalid input data") ||
+            (path === "/transaction/refund" && envelope.error === "Invalid input parameters"));
         throw PolrError.from(
-          "BAD_GATEWAY",
-          POLR_ERROR_CODES.PROVIDER_TRANSACTION_FAILED,
-          `Przelewy24 ${path} failed: HTTP ${response.status} ${JSON.stringify(data)}`,
+          denied || invalid ? "BAD_REQUEST" : "BAD_GATEWAY",
+          denied || invalid
+            ? POLR_ERROR_CODES.PROVIDER_REQUEST_REJECTED
+            : POLR_ERROR_CODES.PROVIDER_TRANSACTION_FAILED,
+          `Przelewy24 ${path} returned HTTP ${response.status} (P24 ${envelope?.code ?? envelope?.responseCode ?? "unknown"})`,
         );
       }
 

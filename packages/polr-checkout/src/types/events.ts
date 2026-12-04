@@ -19,6 +19,7 @@ export interface PolrOrderEventPayload {
   metadata: Record<string, string>;
   providerId: string;
   providerTransactionId: string | null;
+  cancelledAt: Date | null;
   paidAt: Date | null;
   createdAt: Date;
 }

@@ -1,6 +1,4 @@
-import type { PolrLogger, PolrLoggingOptions, PolrLogMethod } from "../types/options";
-
-import { generateId } from "./utils";
+import type { PolrLogger, PolrLoggingOptions } from "../types/options";
 
 const levels = {
   silent: 0,
@@ -12,16 +10,6 @@ const levels = {
 } as const;
 
 type LogLevel = keyof typeof levels;
-
-export interface PolrInternalLogger extends Required<PolrLogger> {
-  trace: PolrLogMethod & {
-    run: <T>(prefix: string, fn: () => T | Promise<T>) => T | Promise<T>;
-  };
-}
-
-export function getTraceId(): string | undefined {
-  return undefined;
-}
 
 function isEnabled(current: LogLevel, target: LogLevel): boolean {
   return levels[current] >= levels[target] && current !== "silent";
@@ -59,27 +47,14 @@ function createConsoleLogger(level: LogLevel): Required<PolrLogger> {
   };
 }
 
-function normalizeLogger(logger: PolrLogger | undefined, level: LogLevel): Required<PolrLogger> {
-  const fallback = createConsoleLogger(level);
+export function createPolrLogger(logging?: PolrLoggingOptions): Required<PolrLogger> {
+  const logger = logging?.logger;
+  const fallback = createConsoleLogger(logging?.level ?? "info");
   return {
     debug: logger?.debug ?? fallback.debug,
     error: logger?.error ?? fallback.error,
     info: logger?.info ?? fallback.info,
     trace: logger?.trace ?? fallback.trace,
     warn: logger?.warn ?? fallback.warn,
-  };
-}
-
-export function createPolrLogger(logging?: PolrLoggingOptions): PolrInternalLogger {
-  const logger = normalizeLogger(logging?.logger, logging?.level ?? "info");
-  const traceFn = ((...args: unknown[]) => logger.trace(...args)) as PolrInternalLogger["trace"];
-  traceFn.run = <T>(prefix: string, fn: () => T | Promise<T>): T | Promise<T> => {
-    logger.trace({ traceId: generateId(prefix, 12) }, "trace started");
-    return fn();
-  };
-
-  return {
-    ...logger,
-    trace: traceFn,
   };
 }

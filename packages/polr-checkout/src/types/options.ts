@@ -24,8 +24,7 @@ export interface PolrOptions {
 
   /**
    * Mount path for the polr handler, e.g. `/polr` or `/checkout`.
-   * Webhook lands at `${basePath}/webhook` and HTTP API methods at
-   * `${basePath}/api/...`.
+   * Webhook path is `${basePath}/webhook/${provider.id}`.
    * @default "/polr"
    */
   basePath?: string;

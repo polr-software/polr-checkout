@@ -1,5 +1,10 @@
 {
   "extends": "./tsconfig.base.json",
-  "include": ["./*.ts", "./*.js"],
-  "references": []
+  "compilerOptions": {
+    "paths": {
+      "@polr-software/checkout": ["./packages/polr-checkout/src/index.ts"]
+    }
+  },
+  "include": ["*.ts", "packages/**/*.ts"],
+  "exclude": ["**/dist", "**/node_modules"]
 }

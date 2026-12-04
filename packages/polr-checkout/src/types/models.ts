@@ -10,6 +10,7 @@ export type OrderStatus =
   | "pending"
   | "paid"
   | "failed"
+  | "returned"
   | "expired"
   | "cancelled"
   | "partially_refunded"

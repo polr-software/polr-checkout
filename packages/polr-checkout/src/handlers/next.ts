@@ -18,8 +18,7 @@ export function polrHandler(polr: Pick<PolrInstance, "handler">): {
 }
 
 /**
- * Exposes only the provider webhook route for apps that do not need the public
- * order/shipping HTTP API.
+ * Next.js route handlers with an optional, narrower webhook path filter.
  */
 export function polrWebhookHandler(
   polr: Pick<PolrInstance, "handler" | "options">,
@@ -30,7 +29,7 @@ export function polrWebhookHandler(
 } {
   const basePath = normalizeBasePath(options.basePath ?? polr.options.basePath ?? "/polr");
   const providerId = options.providerId ?? polr.options.provider.id;
-  const webhookPath = `${basePath}/webhook/${providerId}`;
+  const webhookPath = `${basePath === "/" ? "" : basePath}/webhook/${providerId}`;
 
   return {
     GET: () => new Response(null, { headers: { Allow: "POST" }, status: 405 }),

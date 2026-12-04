@@ -1,27 +1,22 @@
-import { fileURLToPath } from "node:url";
-
 import { defineConfig } from "tsdown";
 
-import { createPackageTsdownConfig } from "../../tsdown.base.ts";
-
-export default defineConfig(
-  createPackageTsdownConfig({
-    packageRoot: fileURLToPath(new URL(".", import.meta.url)),
-    copy: [
-      {
-        flatten: false,
-        from: "src/database/migrations/**/*",
-      },
-    ],
-    entry: {
-      index: "src/index.ts",
-      "handlers/next": "src/handlers/next.ts",
-      "client/index": "src/client/index.ts",
-      "database/index": "src/database/index.ts",
-      "database/neon-http": "src/database/neon-http.ts",
-      "database/node-postgres": "src/database/node-postgres.ts",
-      "migrations/neon-http": "src/migrations/neon-http.ts",
-      "migrations/node-postgres": "src/migrations/node-postgres.ts",
-    },
-  }),
-);
+export default defineConfig({
+  entry: [
+    "src/index.ts",
+    "src/database/index.ts",
+    "src/database/neon-http.ts",
+    "src/database/node-postgres.ts",
+    "src/handlers/next.ts",
+    "src/migrations/node-postgres.ts",
+    "src/shipping/index.ts",
+  ],
+  dts: true,
+  fixedExtension: false,
+  target: "es2022",
+  unbundle: true,
+  copy: [
+    { from: "src/migrations/review-0.0.7.sql", to: "dist/migrations" },
+    { from: "src/database/migrations/*.sql", to: "dist/database/migrations" },
+    { from: "src/database/migrations/meta/_journal.json", to: "dist/database/migrations/meta" },
+  ],
+});

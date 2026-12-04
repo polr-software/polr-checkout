@@ -4,7 +4,7 @@ dist
 .next
 .cache
 .env
-.env.local
+.env.*
 *.log
 *.tsbuildinfo
 .DS_Store

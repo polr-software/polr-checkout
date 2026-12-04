@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   notificationSign,
   registrationSign,
+  refundNotificationSign,
   sha384OfJson,
   timingSafeEqualHex,
   verificationSign,
@@ -24,39 +25,30 @@ describe("registrationSign", () => {
   it("matches a known fixture", async () => {
     const sign = await registrationSign({
       sessionId: "session-1",
-      merchantId: 123456,
+      merchantId: 123,
       amount: 4500,
       currency: "PLN",
-      crcKey: "test-crc-00000000",
+      crcKey: "test-registration-crc",
     });
-    // sha384 of {"sessionId":"session-1","merchantId":123456,"amount":4500,"currency":"PLN","crc":"test-crc-00000000"}
-    expect(sign).toMatch(/^[a-f0-9]{96}$/);
-    // The same input must always produce the same hash.
-    expect(
-      await registrationSign({
-        sessionId: "session-1",
-        merchantId: 123456,
-        amount: 4500,
-        currency: "PLN",
-        crcKey: "test-crc-00000000",
-      }),
-    ).toEqual(sign);
+    expect(sign).toEqual(
+      "90c4f7203a17f69632ad943c85db0af0c2b0b1e7d304f8b81193081c0c5fab95a25e49c587a187231afc889f8e658b30",
+    );
   });
 
   it("differs when any field changes", async () => {
     const base = await registrationSign({
       sessionId: "session-1",
-      merchantId: 123456,
+      merchantId: 123,
       amount: 4500,
       currency: "PLN",
-      crcKey: "test-crc-00000000",
+      crcKey: "test-registration-crc",
     });
     const other = await registrationSign({
       sessionId: "session-1",
-      merchantId: 123456,
+      merchantId: 123,
       amount: 4501,
       currency: "PLN",
-      crcKey: "test-crc-00000000",
+      crcKey: "test-registration-crc",
     });
     expect(base).not.toEqual(other);
   });
@@ -71,7 +63,9 @@ describe("verificationSign", () => {
       currency: "PLN",
       crcKey: "k",
     });
-    expect(sign).toMatch(/^[a-f0-9]{96}$/);
+    expect(sign).toBe(
+      "1b119ffdc74fa772887a53848edb1d337a23b9a225b358473ffa7a24881ae08c6439f68ebe45cc697d7fee1223b959ca",
+    );
   });
 });
 
@@ -89,8 +83,27 @@ describe("notificationSign", () => {
       statement: "stmt",
       crcKey: "k",
     });
-    expect(sign).toMatch(/^[a-f0-9]{96}$/);
+    expect(sign).toBe(
+      "bd91802e9a49917d511bbf56f5b6f9f160c29d47b6e0447932b1a1c36874e131388a23f6f94176d73fe90a6a311e72d4",
+    );
   });
+});
+
+it("matches an independent refund notification digest", async () => {
+  expect(
+    await refundNotificationSign({
+      orderId: 123,
+      sessionId: "s",
+      refundsUuid: "test-batch",
+      merchantId: 1,
+      amount: 100,
+      currency: "PLN",
+      status: 0,
+      crcKey: "test-crc",
+    }),
+  ).toBe(
+    "ade272f56b2a3035f1d9f054ab98b88b90ccb87910604f4974af1c3a43cb3da447bb8407975baf489fc44e6e9211d0f7",
+  );
 });
 
 describe("timingSafeEqualHex", () => {
