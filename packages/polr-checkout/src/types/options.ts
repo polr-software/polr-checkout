@@ -50,6 +50,9 @@ export interface PolrOptions {
   /** Minimum total (in minor units) accepted by `createOrder`. */
   minOrderAmount?: number;
 
+  /** Local payment window in whole seconds, starting when a new order is stored. */
+  expiresIn?: number;
+
   /** Resolver used to attach shipping cost to orders with `mode: "delivery"`. */
   shipping?: ShippingResolver;
 

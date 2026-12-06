@@ -259,7 +259,8 @@ it("registers, verifies a signed webhook and syncs from workerd through Neon HTT
           status: 307,
           headers: { Location: "https://redirect.invalid/" },
         });
-      const body = (await request.json()) as { sign: string; sessionId: string };
+      const body = (await request.json()) as { sign: string; sessionId: string; timeLimit: number };
+      expect(body.timeLimit).toBe(12);
       const expected = createHash("sha384")
         .update(
           JSON.stringify({
@@ -278,7 +279,7 @@ it("registers, verifies a signed webhook and syncs from workerd through Neon HTT
   try {
     const response = await runtime.dispatchFetch("https://worker.invalid/");
     expect(response.status).toBe(200);
-    const order = (await response.json()) as { id: string };
+    const order = (await response.json()) as { id: string; expiresAt: string };
     workerOrderId = order.id;
     expect(order).toMatchObject({
       amount: 1000,
@@ -290,7 +291,11 @@ it("registers, verifies a signed webhook and syncs from workerd through Neon HTT
     );
     expect(notification.status).toBe(200);
     const synced = await runtime.dispatchFetch("https://worker.invalid/sync?id=" + workerOrderId);
-    expect(await synced.json()).toMatchObject({ status: "paid", refundedAmount: 0 });
+    expect(await synced.json()).toMatchObject({
+      status: "paid",
+      refundedAmount: 0,
+      expiresAt: order.expiresAt,
+    });
     redirect = true;
     const retry = await runtime.dispatchFetch("https://worker.invalid/redirect");
     expect(await retry.json()).toMatchObject({ status: "pending", paymentUrl: null });
@@ -319,9 +324,11 @@ describe.each(["postgres", "neon"])("%s payment lifecycle", (driver) => {
     database = adapter(),
     providerId = driver,
     merchant = merchantId,
+    expiresIn?: number,
   ) {
     const checkout = createCheckout({
       database,
+      expiresIn,
       provider: przelewy24({
         providerId,
         merchantId: merchant,
@@ -349,6 +356,461 @@ describe.each(["postgres", "neon"])("%s payment lifecycle", (driver) => {
         : path.endsWith("/verify")
           ? ok({ status: "success" })
           : missing();
+  });
+
+  it("persists the deadline before POST and hides a redirect received at the deadline, including on replay", async () => {
+    const database = adapter();
+    const base = setup({}, database, driver, merchantId, 900).checkout;
+    const checkout = createCheckout({
+      ...base.options,
+      events: {
+        "order.created": ({ payload }) => {
+          payload.order.expiresAt?.setTime(0);
+        },
+      },
+    });
+    const start = Date.now();
+    const expiresAt = new Date(start + 900_000);
+    vi.useFakeTimers({ toFake: ["Date"], now: start });
+    try {
+      const observed: unknown[] = [];
+      reply = async (method, path, body) => {
+        const row = await database.store.getOrder(String(body.sessionId));
+        observed.push({
+          method,
+          path,
+          timeLimit: body.timeLimit,
+          createdAt: row?.createdAt,
+          expiresAt: row?.expiresAt,
+        });
+        vi.setSystemTime(expiresAt);
+        return token();
+      };
+      const input = purchase();
+      const order = await checkout.createOrder(input);
+      expect(observed).toEqual([
+        {
+          method: "POST",
+          path: "/transaction/register",
+          timeLimit: 15,
+          createdAt: new Date(start),
+          expiresAt,
+        },
+      ]);
+      expect(order).toMatchObject({ status: "expired", expiresAt, paymentUrl: null });
+      const reconfigured = setup({}, adapter(), driver, merchantId, 1800).checkout;
+      const lookup = vi.fn(() => missing());
+      reply = lookup;
+      expect(await reconfigured.createOrder(input)).toEqual(order);
+      expect(await checkout.getOrder(order.id)).toMatchObject({
+        status: "expired",
+        expiresAt,
+        paymentUrl: null,
+      });
+      await expect(checkout.cancelOrder({ id: order.id })).rejects.toMatchObject({
+        code: "ORDER_INVALID_STATE",
+      });
+      expect(lookup).not.toHaveBeenCalled();
+      expect((await reconfigured.syncOrder({ id: order.id }))?.status).toBe("expired");
+      expect(lookup.mock.calls).toHaveLength(1);
+      reply = () =>
+        ok({ status: 0, orderId: 0, sessionId: order.id, amount: 1000, currency: "PLN" });
+      expect(await checkout.syncOrder({ id: order.id })).toMatchObject({
+        status: "expired",
+        paymentUrl: null,
+      });
+      expect(await database.store.getOrder(order.id)).toMatchObject({
+        status: "pending",
+        expiresAt,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("prevents expiry races at dispatch and cancellation, including confirmed recovery", async () => {
+    const database = adapter();
+    const { checkout } = setup({}, database, driver, merchantId, 900);
+    const input = purchase();
+    vi.spyOn(database.store, "claimDispatch").mockResolvedValueOnce(null);
+    const { id } = await checkout.createOrder(input);
+    const past = new Date(Date.now() - 60_000);
+    await pool.query("update polr_order set expires_at=$2 where id=$1", [id, past.toISOString()]);
+    expect(await database.store.claimDispatch("order", id, "ready")).toBeNull();
+    expect(await database.store.setOrderCancelled({ id })).toBeNull();
+    const methods: string[] = [];
+    reply = (method) => {
+      methods.push(method);
+      return missing();
+    };
+    expect(await checkout.createOrder(input)).toMatchObject({
+      id,
+      status: "expired",
+      paymentUrl: null,
+    });
+    expect((await checkout.syncOrder({ id }))?.status).toBe("expired");
+    const attempt = randomUUID();
+    await pool.query("update polr_order set dispatch=$2 where id=$1", [id, attempt]);
+    expect(await checkout.syncOrder({ id, confirmedUnsentAttempt: attempt })).toMatchObject({
+      status: "expired",
+      dispatch: attempt,
+      paymentUrl: null,
+    });
+    expect(methods).toEqual(["GET", "GET"]);
+    await pool.query("update polr_order set status='expired' where id=$1", [id]);
+    expect(
+      await database.store.setOrderFailed({ id, attempt: "stale", error: "refused" }),
+    ).toBeNull();
+    expect(await database.store.setOrderFailed({ id, attempt, error: "refused" })).toMatchObject({
+      status: "failed",
+    });
+  });
+
+  it.each(["dispatch", "cancellation"] as const)(
+    "checks the deadline after a row lock delays %s",
+    async (operation) => {
+      const { store } = adapter();
+      const { id } = await setup().checkout.createOrder(purchase());
+      const { rows } = await pool.query<{ deadline: string }>(
+        `update polr_order
+         set dispatch = 'ready', expires_at = timezone('UTC', clock_timestamp()) + interval '3 seconds'
+         where id = $1 returning expires_at::text as deadline`,
+        [id],
+      );
+      const { deadline } = rows[0]!;
+      const locker = await pool.connect();
+      let write: Promise<unknown> | undefined;
+      try {
+        await locker.query("begin");
+        const { rows } = await locker.query<{ pid: number }>(
+          "select pg_backend_pid() as pid from polr_order where id = $1 for update",
+          [id],
+        );
+        write =
+          operation === "dispatch"
+            ? store.claimDispatch("order", id, "ready")
+            : store.setOrderCancelled({ id });
+        void write.catch(() => undefined);
+
+        await vi.waitFor(
+          async () => {
+            const { rows: waits } = await pool.query(
+              `select exists (
+                 select 1 from pg_stat_activity
+                 where datname = current_database() and $1 = any(pg_blocking_pids(pid))
+               ) as blocked, timezone('UTC', clock_timestamp()) < $2::timestamp as open`,
+              [rows[0]!.pid, deadline],
+            );
+            expect(waits[0]).toEqual({ blocked: true, open: true });
+          },
+          { interval: 20, timeout: 2_500 },
+        );
+        await locker.query("select pg_sleep_until($1::timestamp at time zone 'UTC')", [deadline]);
+      } finally {
+        await locker.query("rollback").finally(() => locker.release());
+        await write?.catch(() => undefined);
+      }
+
+      expect(await write).toBeNull();
+      expect(await store.getOrder(id)).toMatchObject({
+        status: "pending",
+        dispatch: "ready",
+        cancelledAt: null,
+      });
+    },
+  );
+
+  it("returns a cancellation committed while an order.created listener spans the deadline", async () => {
+    const base = setup({}, adapter(), driver, merchantId, 900).checkout;
+    const checkout = createCheckout({
+      ...base.options,
+      events: {
+        "order.created": async ({ payload: { order } }) => {
+          await base.cancelOrder({ id: order.id });
+          vi.setSystemTime(order.expiresAt!);
+        },
+      },
+    });
+    const post = vi.fn(token);
+    reply = post;
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      expect(await checkout.createOrder(purchase())).toMatchObject({
+        status: "cancelled",
+        paymentUrl: null,
+      });
+      expect(post).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("uses the original remaining time on a delayed first registration and leaves legacy retries timeless", async () => {
+    const database = adapter();
+    const { checkout } = setup({}, database, driver, merchantId, 900);
+    const start = Date.now();
+    vi.useFakeTimers({ toFake: ["Date"], now: start });
+    try {
+      vi.spyOn(database.store, "claimDispatch").mockResolvedValueOnce(null);
+      const input = purchase();
+      const deferred = await checkout.createOrder(input);
+      expect(deferred).toMatchObject({
+        status: "pending",
+        paymentUrl: null,
+        expiresAt: new Date(start + 900_000),
+      });
+      const post = vi.fn(token);
+      reply = post;
+      vi.setSystemTime(start + 300_000);
+      const reconfigured = setup({}, adapter(), driver, merchantId, 1800).checkout;
+      const recovered = await reconfigured.createOrder(input);
+      expect(recovered).toMatchObject({
+        id: deferred.id,
+        status: "pending",
+        expiresAt: deferred.expiresAt,
+        paymentUrl: expect.any(String),
+      });
+      expect(post).toHaveBeenCalledExactlyOnceWith(
+        "POST",
+        "/transaction/register",
+        expect.objectContaining({ timeLimit: 10 }),
+      );
+
+      const legacyInput = purchase();
+      const legacy = await setup().checkout.createOrder(legacyInput);
+      expect(legacy.expiresAt).toBeNull();
+      vi.setSystemTime(start + 86_400_000);
+      expect(await reconfigured.createOrder(legacyInput)).toEqual(legacy);
+      expect(post).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not submit when the clock crosses the deadline while awaiting the dispatch claim", async () => {
+    const database = adapter();
+    const { checkout } = setup({}, database, driver, merchantId, 900);
+    const start = Date.now();
+    vi.useFakeTimers({ toFake: ["Date"], now: start });
+    try {
+      const claim = database.store.claimDispatch.bind(database.store);
+      vi.spyOn(database.store, "claimDispatch").mockImplementationOnce(async (...args) => {
+        const attempt = await claim(...args);
+        vi.setSystemTime(start + 900_000);
+        return attempt;
+      });
+      const post = vi.fn(token);
+      reply = post;
+      const order = await checkout.createOrder(purchase());
+      expect(order).toMatchObject({ status: "expired", paymentUrl: null });
+      expect(await database.store.getOrder(order.id)).toMatchObject({
+        dispatch: null,
+        error: null,
+      });
+      expect(post).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("settles a verified late payment once when the webhook races reconciliation", async () => {
+    const database = adapter();
+    const paid = vi.fn();
+    const settle = vi.spyOn(database.store, "setOrderPaid");
+    const { checkout, notify } = setup({ orderPaid: paid }, database, driver, merchantId, 900);
+    const { id, expiresAt } = await checkout.createOrder(purchase());
+    vi.useFakeTimers({ toFake: ["Date"], now: expiresAt! });
+    try {
+      expect((await checkout.getOrder(id))?.status).toBe("expired");
+      expect((await notify(paymentBody(id, merchantId, { currency: "EUR" }))).status).toBe(409);
+      expect((await checkout.getOrder(id))?.paidAt).toBeNull();
+      reply = (method) =>
+        method === "PUT"
+          ? ok({ status: "success" })
+          : ok({
+              status: 1,
+              sessionId: id,
+              orderId: transactionId(id),
+              amount: 1000,
+              currency: "PLN",
+            });
+      const [notification, reconciled] = await Promise.all([
+        notify(payment(id)),
+        checkout.syncOrder({ id }),
+      ]);
+      expect(notification.status).toBe(200);
+      expect(reconciled).toMatchObject({
+        status: "paid",
+        paidAt: expiresAt,
+        expiresAt,
+        paymentUrl: null,
+      });
+      const writes = await Promise.all(settle.mock.results.map((call) => call.value));
+      expect(writes.filter(Boolean)).toHaveLength(1);
+      expect(paid).toHaveBeenCalledWith({
+        order: expect.objectContaining({ id, status: "paid", expiresAt, paidAt: expiresAt }),
+      });
+      expect((await notify(payment(id))).status).toBe(200);
+      expect((await notify(paymentBody(id, merchantId, { amount: 999 }))).status).toBe(409);
+      expect((await checkout.getOrder(id))?.paidAt).toEqual(expiresAt);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("returns the late settlement if its webhook arrives before a lost registration response", async () => {
+    const { checkout, notify } = setup({}, adapter(), driver, merchantId, 900);
+    const start = Date.now();
+    vi.useFakeTimers({ toFake: ["Date"], now: start });
+    try {
+      const notifications: number[] = [];
+      reply = async (method, _path, body) => {
+        if (method === "PUT") return ok({ status: "success" });
+        vi.setSystemTime(start + 900_001);
+        notifications.push((await notify(payment(String(body.sessionId)))).status);
+        return { drop: true };
+      };
+      const input = purchase();
+      const order = await checkout.createOrder(input);
+      expect(notifications).toEqual([200]);
+      expect(order).toMatchObject({
+        status: "paid",
+        paymentUrl: null,
+        expiresAt: new Date(start + 900_000),
+      });
+      expect(await checkout.createOrder(input)).toEqual(order);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("preserves cancellation history on late settlement and honors an operator return after expiry", async () => {
+    const { checkout, notify } = setup({}, adapter(), driver, merchantId, 900);
+    const cancelled = await checkout.createOrder(purchase());
+    const returned = await checkout.createOrder(purchase());
+    await checkout.cancelOrder({ id: cancelled.id, reason: "buyer left" });
+    const cancelledAt = (await checkout.getOrder(cancelled.id))!.cancelledAt;
+    expect(cancelledAt).toBeInstanceOf(Date);
+    const late = new Date(
+      Math.max(cancelled.expiresAt!.getTime(), returned.expiresAt!.getTime()) + 1,
+    );
+    vi.useFakeTimers({ toFake: ["Date"], now: late });
+    try {
+      expect(await checkout.getOrder(cancelled.id)).toMatchObject({
+        status: "cancelled",
+        paymentUrl: null,
+      });
+      expect((await notify(payment(cancelled.id))).status).toBe(200);
+      expect(await checkout.getOrder(cancelled.id)).toMatchObject({
+        status: "paid",
+        paidAt: late,
+        expiresAt: cancelled.expiresAt,
+        cancelledAt,
+        cancelReason: "buyer left",
+      });
+      reply = () =>
+        ok({
+          status: 3,
+          sessionId: returned.id,
+          orderId: transactionId(returned.id),
+          amount: 1000,
+          currency: "PLN",
+        });
+      expect(await checkout.syncOrder({ id: returned.id })).toMatchObject({
+        status: "returned",
+        paidAt: null,
+        refundedAmount: 0,
+        paymentUrl: null,
+      });
+      expect((await notify(payment(returned.id))).status).toBe(409);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("filters effective status before pagination and keeps legacy rows without a deadline", async () => {
+    const database = adapter();
+    const providerId = driver + "-expiry-pages";
+    const { checkout } = setup({}, database, providerId, merchantId + 2000, 900);
+    await checkout.listOrders();
+    const createdAt = new Date("2020-01-01T00:00:00Z");
+    const future = new Date(Date.now() + 3_600_000);
+    const rows = [
+      ["5", "pending", null],
+      ["4", "pending", createdAt],
+      ["3", "paid", createdAt],
+      ["2", "expired", null],
+      ["1", "pending", future],
+    ] as const;
+    for (const [suffix, status, expiresAt] of rows)
+      await database.store.createOrder({
+        id: providerId + suffix,
+        providerId,
+        status,
+        expiresAt,
+        createdAt,
+        amount: 1000,
+        subtotal: 1000,
+        currency: "PLN",
+        description: "Page fixture",
+        customer: purchase().customer,
+        paidAt: status === "paid" ? createdAt : null,
+        providerData: { paymentUrl: "https://shop.example/pay" },
+      });
+    for (const [status, suffixes] of [
+      ["pending", ["5", "1"]],
+      ["expired", ["4", "2"]],
+    ] as const) {
+      const first = await checkout.listOrders({ status, limit: 1 });
+      expect(first.hasMore).toBe(true);
+      const second = await checkout.listOrders({
+        status,
+        limit: 1,
+        before: { createdAt, id: first.orders[0]!.id },
+      });
+      expect(second.hasMore).toBe(false);
+      expect(
+        [...first.orders, ...second.orders].map((o) => [o.id, o.status, o.paymentUrl]),
+      ).toEqual(
+        suffixes.map((suffix) => [
+          providerId + suffix,
+          status,
+          status === "pending" ? "https://shop.example/pay" : null,
+        ]),
+      );
+    }
+    expect((await checkout.listOrders()).orders.map((order) => order.status)).toEqual([
+      "pending",
+      "expired",
+      "paid",
+      "expired",
+      "pending",
+    ]);
+    expect(await checkout.getOrder(providerId + "5")).toMatchObject({
+      status: "pending",
+      expiresAt: null,
+    });
+
+    vi.useFakeTimers({ toFake: ["Date"], now: future.getTime() - 1 });
+    try {
+      const list = database.store.listOrders.bind(database.store);
+      vi.spyOn(database.store, "listOrders").mockImplementationOnce(async (input) => {
+        const page = await list(input);
+        vi.setSystemTime(future);
+        return page;
+      });
+      const before = { createdAt, id: providerId + "5" };
+      const page = await checkout.listOrders({ status: "pending", before });
+      expect(page.orders).toHaveLength(1);
+      expect(page.orders[0]).toMatchObject({
+        id: providerId + "1",
+        status: "pending",
+        paymentUrl: null,
+      });
+      expect((await checkout.getOrder(providerId + "1"))?.status).toBe("expired");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("rejects account alias collisions on reads, lists and checkout retries", async () => {
@@ -514,7 +976,8 @@ describe.each(["postgres", "neon"])("%s payment lifecycle", (driver) => {
   });
 
   it("persists one registration across concurrent retries and rejects a different cart for the key", async () => {
-    const { checkout } = setup();
+    const { checkout } = setup({}, adapter(), driver, merchantId, 900);
+    const alternate = setup({}, adapter(), driver, merchantId, 300).checkout;
     let savedAmount: number | undefined;
     const seen = vi.fn(async (_method: string, _path: string, body: Record<string, unknown>) => {
       savedAmount = (
@@ -524,11 +987,16 @@ describe.each(["postgres", "neon"])("%s payment lifecycle", (driver) => {
     });
     reply = seen;
     const input = purchase();
-    const both = await Promise.all([checkout.createOrder(input), checkout.createOrder(input)]);
+    const both = await Promise.all([checkout.createOrder(input), alternate.createOrder(input)]);
     expect(both[0].id).toBe(both[1].id);
+    const stored = (await checkout.getOrder(both[0].id))!;
+    const duration = stored.expiresAt!.getTime() - stored.createdAt.getTime();
+    expect([300_000, 900_000]).toContain(duration);
+    expect(both.map((order) => order.expiresAt)).toEqual([stored.expiresAt, stored.expiresAt]);
     expect(seen).toHaveBeenCalledTimes(1);
     expect(savedAmount).toBe(1000);
     expect(seen.mock.calls[0]?.[2]).toMatchObject({
+      timeLimit: duration / 60_000,
       urlStatus: "https://shop.example/polr/webhook/" + driver,
       urlReturn: "https://shop.example/done/" + both[0].id,
     });

@@ -31,6 +31,7 @@ export const POLR_ERROR_CODES = defineErrorCodes({
   PROVIDER_REFUND_FAILED: "Provider refund request failed",
 
   ORDER_NOT_FOUND: "Order not found",
+  ORDER_EXPIRED: "The local payment window has closed",
   ORDER_AMOUNT_MISMATCH: "Provider notification amount does not match order",
   ORDER_CURRENCY_MISMATCH: "Provider notification currency does not match order",
   ORDER_ALREADY_PAID: "Order has already been marked paid",

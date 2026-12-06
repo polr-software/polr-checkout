@@ -1,4 +1,5 @@
-import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, desc, eq, getTableColumns, gt, inArray, isNull, lte, or, sql } from "drizzle-orm";
+import type { SQL } from "drizzle-orm";
 
 import { PolrError, POLR_ERROR_CODES } from "../core/errors";
 import { order, providerAccount, refund, webhookEvent } from "./schema";
@@ -13,6 +14,27 @@ import type {
 
 export function drizzleDatabase(db: PolrDatabase): PolrDatabaseAdapter {
   return { store: createDrizzleStore(db) };
+}
+
+function lockOpenOrder(id: string, expectedDispatch?: string) {
+  // Sample the clock only after locking the row, and reuse that instant for cancellation.
+  return sql`(
+    with locked_order as materialized (
+      select ${order.id}, ${order.expiresAt}
+      from ${order}
+      where ${and(
+        eq(order.id, id),
+        eq(order.status, "pending"),
+        expectedDispatch === undefined ? undefined : eq(order.dispatch, expectedDispatch),
+      )}
+      for no key update
+    ), checked_order as materialized (
+      select id, expires_at, timezone('UTC', clock_timestamp()) as checked_at
+      from locked_order
+    )
+    select id, checked_at from checked_order
+    where expires_at is null or expires_at > checked_at
+  ) as open_order`;
 }
 
 export function createDrizzleStore(db: PolrDatabase): PolrStore {
@@ -49,10 +71,14 @@ export function createDrizzleStore(db: PolrDatabase): PolrStore {
     async claimDispatch(kind, id, expected) {
       const table = kind === "order" ? order : refund;
       const attempt = crypto.randomUUID();
+      const eligible =
+        kind === "order"
+          ? sql`${order.id} = (select id from ${lockOpenOrder(id, expected)})`
+          : and(eq(refund.id, id), eq(refund.dispatch, expected), eq(refund.status, "pending"));
       const [claimed] = await db
         .update(table)
         .set({ dispatch: attempt })
-        .where(and(eq(table.id, id), eq(table.dispatch, expected), eq(table.status, "pending")))
+        .where(eligible)
         .returning({ id: table.id });
       return claimed ? attempt : null;
     },
@@ -111,8 +137,20 @@ export function createDrizzleStore(db: PolrDatabase): PolrStore {
 
     async listOrders(input) {
       const limit = Math.min(Math.max(input.limit ?? 20, 1), 100);
-      const conditions = [eq(order.providerId, input.providerId)];
-      if (input.status) conditions.push(eq(order.status, input.status));
+      const conditions: (SQL | undefined)[] = [eq(order.providerId, input.providerId)];
+      const asOf = input.asOf ?? new Date();
+      if (input.status === "expired") {
+        conditions.push(
+          or(
+            eq(order.status, "expired"),
+            and(eq(order.status, "pending"), lte(order.expiresAt, asOf)),
+          ),
+        );
+      } else if (input.status) {
+        conditions.push(eq(order.status, input.status));
+        if (input.status === "pending")
+          conditions.push(or(isNull(order.expiresAt), gt(order.expiresAt, asOf)));
+      }
       if (input.before)
         conditions.push(
           sql`(${order.createdAt}, ${order.id}) < (${input.before.createdAt.toISOString()}::timestamp, ${input.before.id})`,
@@ -133,13 +171,14 @@ export function createDrizzleStore(db: PolrDatabase): PolrStore {
       const [updated] = await db
         .update(order)
         .set({
-          cancelledAt: new Date(),
+          cancelledAt: sql`open_order.checked_at`,
           cancelReason: input.reason ?? null,
           status: "cancelled",
-          updatedAt: new Date(),
+          updatedAt: sql`open_order.checked_at`,
         })
-        .where(and(eq(order.id, input.id), eq(order.status, "pending")))
-        .returning();
+        .from(lockOpenOrder(input.id))
+        .where(sql`${order.id} = open_order.id`)
+        .returning(getTableColumns(order));
       return updated ?? null;
     },
 
@@ -172,7 +211,7 @@ export function createDrizzleStore(db: PolrDatabase): PolrStore {
             eq(order.id, input.id),
             input.returned
               ? sql`${order.providerReturnedAt} is null and (${order.providerTransactionId} is null or ${order.providerTransactionId} = ${input.providerTransactionId ?? null})`
-              : eq(order.status, "pending"),
+              : inArray(order.status, ["pending", "expired"]),
             input.attempt ? eq(order.dispatch, input.attempt) : undefined,
           ),
         )

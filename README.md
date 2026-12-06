@@ -53,7 +53,36 @@ const order = await checkout.createOrder({
 if (order.paymentUrl) return Response.redirect(order.paymentUrl, 303);
 ```
 
-If a pending order has no payment URL, reconcile it using `checkout.syncOrder({ id })`. You can also sync on the buyer’s return. The return URL alone does not confirm payment. `cancelOrder` records a local cancellation. A verified late payment can still move the order to `paid`, so check `cancelledAt` before fulfillment.
+Use the webhook as the primary source of payment updates and `getOrder` for status pages and polling. Use `checkout.syncOrder({ id })` for targeted reconciliation of the original payment, such as a pending order without a payment URL. Reconciliation can send a ready registration, verify a payment and run hooks. The return URL alone does not confirm payment.
+
+## Payment session expiry
+
+Set `expiresIn` once on the checkout instance, in positive whole seconds. The first insert stores `expiresAt` alongside the order, before registration. A retry with the same idempotency key uses that deadline even after the configuration changes. Omitting `expiresIn` creates orders with a null deadline. Upgrading from 0.1.0 uses the existing `expires_at` column and preserves nulls on historical orders. If your application constructs typed order results or hook fixtures itself, supply `expiresAt: null` for orders without a deadline.
+
+```ts
+const checkout = createCheckout({
+  ...shopOptions,
+  expiresIn: 15 * 60,
+  provider: przelewy24(merchantOptions),
+});
+const { id, status, expiresAt, paymentUrl } = await checkout.createOrder(input);
+```
+
+| Status      | Meaning                                                                                                                                                                                                                |
+| ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `pending`   | Awaiting a financial result, with an open or unspecified local deadline. An interrupted submission can have a null payment URL.                                                                                        |
+| `expired`   | A pending order reached its local deadline (`now >= expiresAt`), or the stored status was already expired. POLR stops issuing redirects and registering attempts for this order, including manually confirmed retries. |
+| `cancelled` | The application explicitly cancelled an open pending order. Calling `cancelOrder` on an expired session gives `ORDER_INVALID_STATE`. POLR retains `cancelledAt` if funds arrive later.                                 |
+| `failed`    | A definite registration rejection or a provider-reported failure. A timeout or missing transaction leaves the financial outcome open.                                                                                  |
+| `paid`      | POLR accepted a verified payment. Refunds and provider returns retain their existing accounting rules.                                                                                                                 |
+
+`createOrder`, `getOrder`, `syncOrder`, events, hooks and `listOrders` use the effective status. A page filters before applying its cursor and limit and reports status at one instant for that page. A link that reaches its deadline while reading the page is suppressed. Each new page request evaluates the current state. Local expiry requires no polling, write on read or expiry event. Direct database readers can still see stored `pending` and should also check `expires_at`. Custom stores must use `input.asOf` to filter `listOrders` before pagination and enforce the open window atomically when claiming an order dispatch or cancelling it.
+
+**Przelewy24.** The adapter converts the remaining window immediately before registration to whole minutes, rounding up. Choose up to 5,940 seconds for P24. A remaining window over 99 minutes is rejected before submission. With a local deadline, the stored value takes precedence over P24 defaults and per-order `timeLimit`. Without one, the 0.1.0 behavior applies, including `timeLimit: 0` for no P24 time limit. Normal registration returns a token. The extended API has a separate operation with `ttl` for token lifetime (up to 31 days). The provider can still accept payment via a link the buyer already received. P24 sends payment notifications for successful payments only. [P24 registration and notifications](https://developers.przelewy24.pl/index.php?pl=#tag/Transaction-service-API/operation/registerTransaction) · [P24 extended API](https://developers.przelewy24.pl/extended/pl_x_documentation_1.0.yaml)
+
+**Late payments.** Keep the webhook active after expiry or cancellation. A signed notification still goes through verification and amount, currency, account and transaction identity checks. An explicit `syncOrder` can recover the same payment. P24 status `0` or a confirmed missing session leaves the local outcome in place, `1` requires verification, `2` confirms payment and `3` reports a provider return. A valid late payment is booked once and can move the order to `paid`. Use `cancelledAt` and compare `paidAt >= expiresAt` when both dates exist to apply your application's fulfillment or refund policy. `paidAt` records when POLR confirmed the payment. A delayed notification can describe a buyer who paid on time. Persist the application's decision and deduplicate side effects because hooks may run more than once. [P24 transaction API](https://developers.przelewy24.pl/yaml/pl_documentation_1.0.yaml)
+
+For Trepomodori, deploy the fulfillment and refund policy, server-side reconciliation and the unified status page before setting `expiresIn`. [Instrukcja wdrożenia w Trepomodori](docs/trepomodori-payment-expiry.md)
 
 ## Refund a payment
 

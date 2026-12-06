@@ -16,7 +16,7 @@
     },
     "packages/polr-checkout": {
       "name": "@polr-software/checkout",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "dependencies": {
         "drizzle-orm": "^0.45.1",
       },
@@ -37,7 +37,7 @@
     },
     "packages/przelewy24": {
       "name": "@polr-software/przelewy24",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "dependencies": {
         "@polr-software/checkout": "workspace:*",
       },

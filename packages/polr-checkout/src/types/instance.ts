@@ -28,7 +28,7 @@ export interface PolrInstance<TOptions extends PolrOptions = PolrOptions> {
   createOrder: (input: CreateOrderInput) => Promise<CreateOrderResult>;
   getOrder: (id: string) => Promise<GetOrderResult | null>;
   listOrders: (input?: ListOrdersInput) => Promise<ListOrdersResult>;
-  /** Syncs a pending local order with the payment provider. May update order state. */
+  /** Reconciles provider results even after expiry or cancellation. May verify payments and run hooks. */
   syncOrder: (input: SyncOrderInput) => Promise<SyncOrderResult | null>;
   cancelOrder: (input: CancelOrderInput) => Promise<CancelOrderResult>;
   resolveShipping: (input: ResolveShippingInput) => Promise<ResolveShippingResult | null>;

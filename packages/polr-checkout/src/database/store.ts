@@ -18,6 +18,8 @@ export interface PolrDatabaseAdapter {
 
 export interface ListStoredOrdersInput {
   providerId: string;
+  /** Instant used to filter effective order status before applying the page limit. */
+  asOf?: Date;
   status?: OrderStatus;
   limit?: number;
   before?: { createdAt: Date; id: string };
@@ -73,6 +75,7 @@ export interface PolrStore {
   /** Permanently binds a provider alias to its non-secret operator account identity. */
   bindProviderAccount(providerId: string, accountId: string): Promise<void>;
   getOrderByKey(providerId: string, key: string): Promise<StoredOrder | null>;
+  /** Atomically claims a pending attempt. An order must still be within its local payment window. */
   claimDispatch(kind: "order" | "refund", id: string, expected: string): Promise<string | null>;
   finishRegistration(
     id: string,
@@ -85,6 +88,7 @@ export interface PolrStore {
   createOrder(row: NewStoredOrder): Promise<StoredOrder>;
   getOrder(id: string): Promise<StoredOrder | null>;
   listOrders(input: ListStoredOrdersInput): Promise<ListStoredOrdersResult>;
+  /** Cancels only an order that is still effectively pending at the write. */
   setOrderCancelled(input: { id: string; reason?: string }): Promise<StoredOrder | null>;
   setOrderFailed(input: {
     attempt?: string;

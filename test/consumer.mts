@@ -6,6 +6,7 @@ import { przelewy24 } from "@polr-software/przelewy24";
 
 const checkout = createCheckout({
   database: neonHttpDatabase("postgres://unused:unused@local.invalid/test"),
+  expiresIn: 900,
   provider: przelewy24({ merchantId: 1, apiKey: "test", crcKey: "test", mode: "sandbox" }),
 });
 assert.equal((await checkout.handler(new Request("https://test.invalid/polr/orders"))).status, 404);

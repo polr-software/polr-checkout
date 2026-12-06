@@ -50,6 +50,7 @@ export interface Przelewy24Options {
 
 export interface Przelewy24Defaults {
   channel?: number;
+  /** P24-only limit in minutes for orders without a local expiresAt. */
   timeLimit?: number;
   language?: string;
   country?: string;
@@ -236,6 +237,22 @@ function validCallbackUrl(value: string) {
   return ["http:", "https:"].includes(url.protocol) && !url.username && !url.password;
 }
 
+function registrationTimeLimit(input: ProviderTransactionInput, defaultLimit: number): number {
+  let minutes = input.providerOptions?.timeLimit ?? defaultLimit;
+  if (input.expiresAt != null) {
+    const remaining = input.expiresAt.getTime() - Date.now();
+    if (remaining <= 0) throw PolrError.from("CONFLICT", POLR_ERROR_CODES.ORDER_EXPIRED);
+    minutes = Math.ceil(remaining / 60_000);
+  }
+  if (typeof minutes !== "number" || !Number.isInteger(minutes) || minutes < 0 || minutes > 99)
+    throw PolrError.from(
+      "BAD_REQUEST",
+      POLR_ERROR_CODES.PROVIDER_REQUEST_REJECTED,
+      "P24 accepts a time limit of 0 to 99 minutes",
+    );
+  return minutes;
+}
+
 async function buildRegisterBody(
   options: Required<Pick<Przelewy24Options, "merchantId" | "crcKey">> & { posId: number },
   defaults: Required<Przelewy24Defaults>,
@@ -246,7 +263,6 @@ async function buildRegisterBody(
     transferLabel?: string;
   };
   const channel = overrides.channel ?? defaults.channel;
-  const timeLimit = overrides.timeLimit ?? defaults.timeLimit;
   const language = overrides.language ?? defaults.language;
   const country = overrides.country ?? defaults.country;
   const encoding = overrides.encoding ?? defaults.encoding;
@@ -254,9 +270,6 @@ async function buildRegisterBody(
   const regulationAccept = overrides.regulationAccept ?? defaults.regulationAccept;
 
   if (
-    !Number.isInteger(timeLimit) ||
-    timeLimit < 0 ||
-    timeLimit > 99 ||
     !Number.isSafeInteger(channel) ||
     channel < 0 ||
     !supportedLanguages.has(language) ||
@@ -306,7 +319,6 @@ async function buildRegisterBody(
     method: overrides.method,
     urlReturn: input.returnUrl,
     urlStatus: input.statusUrl,
-    timeLimit,
     channel,
     waitForResult,
     regulationAccept,
@@ -488,6 +500,7 @@ export function createPrzelewy24Provider(
 
     async createTransaction(input): Promise<ProviderTransactionResult> {
       const body = await buildRegisterBody({ merchantId, posId, crcKey }, defaults, input);
+      body.timeLimit = registrationTimeLimit(input, defaults.timeLimit);
       const result = await client.fetch<RegisterResponse>("/transaction/register", {
         method: "POST",
         body,

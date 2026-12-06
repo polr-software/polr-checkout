@@ -1,7 +1,9 @@
 import { PolrError, POLR_ERROR_CODES } from "./errors";
+import { paymentDeadline } from "../order/payment-window";
 import type { PolrOptions } from "../types/options";
 
 export function assertValidPolrOptions(options: PolrOptions): void {
+  paymentDeadline(new Date(), options.expiresIn);
   if (
     (options.minOrderAmount !== undefined &&
       (!Number.isSafeInteger(options.minOrderAmount) || options.minOrderAmount < 0)) ||

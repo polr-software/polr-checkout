@@ -29,6 +29,8 @@ export interface ProviderTransactionInput {
   shipping: { amount: number; label: string } | null;
   returnUrl: string;
   statusUrl: string;
+  /** Local cutoff for sending a registration. Map the remaining time to a provider timer when supported. */
+  expiresAt?: Date | null;
   metadata?: Record<string, string>;
   providerOptions?: Record<string, unknown>;
 }
@@ -149,7 +151,7 @@ export interface PaymentProvider {
   /** Stable non-secret identity of the merchant, POS and environment behind the webhook alias. */
   readonly accountId?: string;
 
-  /** Only PROVIDER_REQUEST_REJECTED declares a definitive failure. Other errors require reconciliation. */
+  /** Check expiresAt immediately before sending. Throw ORDER_EXPIRED only for a locally expired, unsent request. */
   createTransaction(input: ProviderTransactionInput): Promise<ProviderTransactionResult>;
 
   parseNotification(input: {

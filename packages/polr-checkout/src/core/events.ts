@@ -1,5 +1,6 @@
 import type { PolrContext } from "./context";
 import { PolrError, POLR_ERROR_CODES } from "./errors";
+import { orderStatusAt } from "../order/payment-window";
 import type { StoredOrder, StoredRefund } from "../types/models";
 import type {
   PolrEventName,
@@ -7,10 +8,10 @@ import type {
   PolrOrderEventPayload,
   PolrRefundEventPayload,
 } from "../types/events";
-export function toEventPayload(row: StoredOrder): PolrOrderEventPayload {
+export function toEventPayload(row: StoredOrder, asOf = Date.now()): PolrOrderEventPayload {
   return {
     id: row.id,
-    status: row.status,
+    status: orderStatusAt(row, asOf),
     amount: row.amount,
     subtotal: row.subtotal,
     currency: row.currency,
@@ -21,6 +22,7 @@ export function toEventPayload(row: StoredOrder): PolrOrderEventPayload {
     metadata: row.metadata,
     providerId: row.providerId,
     providerTransactionId: row.providerTransactionId,
+    expiresAt: row.expiresAt && new Date(row.expiresAt),
     paidAt: row.paidAt,
     cancelledAt: row.cancelledAt,
     createdAt: row.createdAt,

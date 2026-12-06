@@ -6,6 +6,7 @@ export default {
   async fetch(request, env) {
     const checkout = createCheckout({
       database: neonHttpDatabase(env.TEST_DATABASE),
+      expiresIn: 12 * 60,
       provider: przelewy24({
         merchantId: 123,
         apiKey: "test",
